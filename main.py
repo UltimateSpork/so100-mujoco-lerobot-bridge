@@ -639,7 +639,7 @@ def run_with_viewer():
                 spent = time.perf_counter() - frame_start
                 time.sleep(max(0.0, steps_per_frame * dt - spent))
     finally:
-        hw_bridge.stop(hw_bridge)
+        hb.stop(hw_bridge)
 
 
 def run_headless(commands):
@@ -664,7 +664,7 @@ def run_headless(commands):
             for name in truth:
                 print("   " + name + " (true position) at " + str(np.round(truth[name], 3)))
     finally:
-        hw_bridge.stop(hw_bridge)
+        hb.stop(hw_bridge)
 
 
 if __name__ == "__main__":

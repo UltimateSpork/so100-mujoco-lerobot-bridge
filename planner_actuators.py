@@ -12,8 +12,8 @@ BIN_CENTER_XY = np.array([-0.03, -0.019])
 BIN_RADIUS = 0.09  # an object is "in the bin" if its centre is within this distance
 
 # Random start layout (used by main.reset_objects)
-SPAWN_X = (-0.20, 0.15)    # object x range (m)
-SPAWN_DY = (-0.17, 0.17)   # object y range, relative to the table centre (m)
+SPAWN_X = (-0.10, 0.10)    # object x range (m)
+SPAWN_DY = (-0.10, 0.17)   # object y range, relative to the table centre (m)
 MIN_BIN_GAP = 0.03        # free space between an object's edge and the bin edge at the start
 MIN_OBJ_GAP = 0.04         # free space between two objects at the start
 HOLD_WIDTH = 0.008         # finger opened this much wider than commanded => something is held

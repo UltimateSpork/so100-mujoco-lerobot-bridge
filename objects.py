@@ -56,35 +56,33 @@ def make_object(parts, height, radius, rgba, desc, density=600.0,
 OBJECT_SPECS = {
     "red_block": make_object(
         [part("box", (0.020, 0.020, 0.020), (0, 0, 0.020))],
-        height=0.04, radius=0.020, rgba=(0.85, 0.10, 0.10, 1), density=640,
+        height=0.02, radius=0.020, rgba=(0.85, 0.10, 0.10, 1), density=640,
         desc="a small red cube"),
 
     "blue_ball": make_object(
         [part("sphere", (0.024,), (0, 0, 0.024))],
-        height=0.048, radius=0.024, rgba=(0.15, 0.30, 0.90, 1), density=530,
+        height=0.024, radius=0.012, rgba=(0.15, 0.30, 0.90, 1), density=530,
         friction=(1.5, 0.005, 0.0001), damping=0.6, view_frac=0.5,
         desc="a blue ball"),
 
-    # Stepped pyramid: three stacked boxes.
-    "orange_pyramid": make_object(
-        [part("box", (0.028, 0.028, 0.006), (0, 0, 0.006)),
-         part("box", (0.020, 0.020, 0.006), (0, 0, 0.018)),
-         part("box", (0.012, 0.012, 0.006), (0, 0, 0.030))],
-        height=0.036, radius=0.040, rgba=hue_rgba(30),
-        desc="an orange stepped pyramid made of three stacked square slabs"),
+    "red_ball": make_object(
+        [part("sphere", (0.024,), (0, 0, 0.024))],
+        height=0.024, radius=0.012, rgba=(0.85, 0.10, 0.10, 1), density=530,
+        friction=(1.5, 0.005, 0.0001), damping=0.6, view_frac=0.5,
+        desc="a red ball"),
 
     # T-shaped block.
     "yellow_tee": make_object(
         [part("box", (0.028, 0.010, 0.014), (0, 0.0110, 0.014)),
          part("box", (0.010, 0.018, 0.014), (0, -0.0170, 0.014))],
-        height=0.028, radius=0.036, rgba=hue_rgba(58),
+        height=0.014, radius=0.018, rgba=hue_rgba(58),
         desc="a yellow T-shaped block"),
 
     # L-shaped bracket.
     "lime_bracket": make_object(
         [part("box", (0.024, 0.010, 0.016), (0.0048, -0.0088, 0.016)),
          part("box", (0.010, 0.014, 0.016), (-0.0092, 0.0152, 0.016))],
-        height=0.032, radius=0.036, rgba=hue_rgba(90),
+        height=0.016, radius=0.018, rgba=hue_rgba(90),
         desc="a light-green L-shaped bracket"),
 
     # Mug: cylinder body with a C-shaped handle (hole in the middle -> non-convex).
@@ -93,7 +91,7 @@ OBJECT_SPECS = {
          part("box", (0.0096, 0.0032, 0.0032), (0.0272, 0, 0.032)),
          part("box", (0.0096, 0.0032, 0.0032), (0.0272, 0, 0.0096)),
          part("box", (0.0032, 0.0032, 0.0128), (0.0336, 0, 0.0208))],
-        height=0.04, radius=0.0376, rgba=hue_rgba(185),
+        height=0.02, radius=0.019, rgba=hue_rgba(185),
         desc="a cyan mug with a handle on one side"),
 
     # Dumbbell: two spheres joined by a capsule bar lying along x.
