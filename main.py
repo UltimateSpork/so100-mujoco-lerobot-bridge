@@ -14,7 +14,7 @@ import llm as op
 import agent as ag
 import vision as vis
 import objects as objs
-from hardware_bridge import FollowerBridgeConfig, SO100FollowerBridge
+import hardware_bridge as hb
 
 MAX_AUTO_RETRIES = 2
 PROMPT = "> "
@@ -553,30 +553,26 @@ def update(sim):
 
 def make_bridge_for_sim(amap):
     primary_side = pa.SIDES[0]
-    sim_joint_names = pa.ARM_JOINTS + [pa.GRIPPER_JOINT]
-    cfg = FollowerBridgeConfig(
-        port=os.environ.get("SO100_PORT", "COM5"),
-        robot_id=os.environ.get("SO100_ID", "my_awesome_follower_arm"),
-        dry_run=BRIDGE_DRY_RUN,
-        run_preemptive_check=PREEMPTIVE_CHECK,
-    )
-    bridge = SO100FollowerBridge(sim_joint_names=sim_joint_names, config=cfg)
-    bridge.connect()
-    return primary_side, bridge
+    joint_names = pa.ARM_JOINTS + [pa.GRIPPER_JOINT]
+    hw = hb.make_bridge(joint_names,
+                        port=os.environ.get("SO100_PORT", "COM5"),
+                        robot_id=os.environ.get("SO100_ID", "my_awesome_follower_arm"),
+                        dry_run=BRIDGE_DRY_RUN,
+                        run_selftest=PREEMPTIVE_CHECK)
+    hb.connect(hw)
+    return primary_side, hw
 
-def step_hardware_bridge(bridge, sim, primary_side, last_tick_ref):
-    interval = bridge.cfg.step_dt
+
+def step_hardware_bridge(hw, sim, primary_side, last_tick_ref):
     now = time.monotonic()
-    if now - last_tick_ref[0] < interval:
+    if now - last_tick_ref[0] < hw["step_dt"]:
         return
     last_tick_ref[0] = now
 
     arm = sim["amap"][primary_side]
     act_indices = np.append(arm["act_ids"], arm["grip_act"])
     delta_rad = sim["data"].ctrl[act_indices] - sim["amap"]["home"][act_indices]
-    is_latched = primary_side in sim.get("grip_latch", {})
-    bridge.step_from_mujoco_delta(delta_rad, grip_latched=is_latched)
-
+    hb.step_from_mujoco_delta(hw, delta_rad, grip_latched=primary_side in sim["grip_latch"])
 # Main program
 
 def make_simulation():
@@ -643,7 +639,7 @@ def run_with_viewer():
                 spent = time.perf_counter() - frame_start
                 time.sleep(max(0.0, steps_per_frame * dt - spent))
     finally:
-        hw_bridge.stop()
+        hw_bridge.stop(hw_bridge)
 
 
 def run_headless(commands):
@@ -668,7 +664,7 @@ def run_headless(commands):
             for name in truth:
                 print("   " + name + " (true position) at " + str(np.round(truth[name], 3)))
     finally:
-        hw_bridge.stop()
+        hw_bridge.stop(hw_bridge)
 
 
 if __name__ == "__main__":

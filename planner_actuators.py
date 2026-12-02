@@ -8,13 +8,13 @@ TABLE_HALF_XY = (0.24, 0.30)
 TABLE_THICKNESS = 0.04
 GRASP_LIFT_DZ = 0.08      # height lifted above object center during carry
 GRASP_CLEAR_DZ = 0.02     # small clearance above grasp center on approach
-BIN_CENTER_XY = np.array([0.0, -0.019])
-BIN_RADIUS = 0.14  # an object is "in the bin" if its centre is within this distance
+BIN_CENTER_XY = np.array([-0.03, -0.019])
+BIN_RADIUS = 0.09  # an object is "in the bin" if its centre is within this distance
 
 # Random start layout (used by main.reset_objects)
-SPAWN_X = (-0.20, 0.20)    # object x range (m)
-SPAWN_DY = (-0.20, 0.20)   # object y range, relative to the table centre (m)
-MIN_BIN_GAP = 0.04         # free space between an object's edge and the bin edge at the start
+SPAWN_X = (-0.20, 0.15)    # object x range (m)
+SPAWN_DY = (-0.17, 0.17)   # object y range, relative to the table centre (m)
+MIN_BIN_GAP = 0.03        # free space between an object's edge and the bin edge at the start
 MIN_OBJ_GAP = 0.04         # free space between two objects at the start
 HOLD_WIDTH = 0.008         # finger opened this much wider than commanded => something is held
 GRIP_LATCH_MARGIN = 0.05   # rad: once at the bin, command the jaw this much tighter than it is, so the squeeze stays gentle but non-zero
