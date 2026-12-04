@@ -8,9 +8,21 @@ Tasks
     "reach"  move the fingertip to the object (easy; train this first)
     "grasp"  pick the object up and lift it 4 cm (train this second, starting from the reach policy)
 
-Action (6)       change of each joint target this step, in [-1, 1] (scaled to a small fraction of the joint range)
-Observation (29) joint angles, joint speeds, current targets, fingertip xyz, object xyz,
-                 object minus fingertip, "gripper is holding something" flag, object lift height
+Action modes
+    "cartesian" (default)  action = [dx, dy, dz, wrist_roll, jaw], each in [-1, 1].
+                           The fingertip target moves by up to MAX_STEP_XYZ per step and a few
+                           inverse-kinematics iterations (same solver idea as planner_actuators.solve_ik,
+                           including the "keep the gripper pitched" term) turn it into joint targets.
+                           "Lift" is simply dz > 0, so the policy no longer has to coordinate five joints.
+    "joint"                action = change of each of the 6 joint targets (the original version).
+                           Models trained in this mode only work with --action-mode joint.
+
+Residual mode (residual=True, cartesian grasp only)
+    The hand-written controller (scripted_action, at the bottom of this file) does the grasp, and the policy's
+    action is only a small correction added on top: executed = scripted + RESIDUAL_SCALE * policy action.
+    The policy also sees which phase the script is in (above / down / close / lift).
+    The learner can only improve on the script (for example by fine-tuning the wrist roll for the object's
+    rotation), and cannot get stuck never discovering how to lift.
 
 Physical properties are re-randomised at every reset (see RANDOMIZATION) so the policy
 cannot rely on one exact set of friction/mass/motor numbers.
@@ -30,13 +42,31 @@ import main as m
 import planner_actuators as pa
 
 SUBSTEPS = 25            # physics steps per env step: 25 * 0.002 s = 20 Hz control
-DELTA_FRAC = 0.02        # max target change per step, as a fraction of each actuator's range
+DELTA_FRAC = 0.02        # joint mode: max target change per step, as a fraction of each actuator's range
 REACH_MIN, REACH_MAX = 0.10, 0.25     # objects spawn this far from the arm's base (m); adjust to your arm
 REACH_SUCCESS = 0.02     # "reach" counts as done when the fingertip is this close (m)
 LIFT_NEEDED = 0.04       # "grasp" counts as done when the object is this far off the table (m)
 NEAR = 0.05              # object must be this close to the fingertip to count as held (m)
-OBS_DIM = 29
 PREGRASP_PROB = 0.5      # in "grasp" episodes, this fraction starts with the fingertip just above the object
+
+# Cartesian mode
+MAX_STEP_XYZ = 0.004     # fingertip target moves at most this far per step (m) = 0.08 m/s at 20 Hz.
+                         # Faster lifts (0.24 m/s) threw the block out of the jaw in testing.
+JAW_FRAC_CART = 0.05     # jaw target moves at most this fraction of its range per step
+ROLL_STEP = 0.15         # wrist roll target moves at most this many radians per step
+START_ROLL = -1.9        # wrist roll at the start of an episode (+- noise). Around 0 the jaw body lands on the object;
+                         # roughly -2.7..-1.2 and +1.8..+2.7 work in testing.
+IK_ITERS = 4             # IK iterations per step (warm-started, so a few are enough)
+TIP_Z_MIN = pa.TABLE_TOP_Z + 0.012    # never command the fingertip into the table
+TIP_Z_MAX = pa.TABLE_TOP_Z + 0.25
+TIP_R_MIN, TIP_R_MAX = 0.05, 0.30     # fingertip target stays between these distances from the arm's base (m)
+
+# Residual mode
+RESIDUAL_SCALE = np.array([0.3, 0.3, 0.3, 0.0, 0.3])    # how much the policy can change each action (x, y, z, -, jaw)
+ROLL_OFFSET_MAX = 0.4    # residual roll is not a nudge but an offset: wrist roll = start roll + this * (smoothed) action, in rad.
+                         # It is frozen once the jaw starts closing (wobbling the wrist while gripping drops the object).
+ROLL_SMOOTH = 0.2        # how fast the roll offset follows the policy output (1 = instantly)
+PHASES = ("above", "down", "close", "lift")
 
 # Each value is multiplied by a number drawn uniformly from (low, high) at every reset. Starting guesses.
 RANDOMIZATION = {
@@ -51,15 +81,19 @@ RANDOMIZATION = {
 class GraspEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self, task="reach", objects=("red_block",), randomize=True, max_steps=150,
-                 pregrasp_prob=PREGRASP_PROB):
+    def __init__(self, task="reach", objects=("red_block",), randomize=True, max_steps=None,
+                 pregrasp_prob=PREGRASP_PROB, action_mode="cartesian", residual=False):
         super().__init__()
         assert task in ("reach", "grasp")
+        assert action_mode in ("cartesian", "joint")
+        assert not residual or (action_mode == "cartesian" and task == "grasp"), "residual needs cartesian grasp"
+        self.residual = residual
         self.task = task
         self.pregrasp_prob = pregrasp_prob
+        self.action_mode = action_mode
         self.objects = list(objects)
         self.randomize = randomize
-        self.max_steps = max_steps
+        self.max_steps = max_steps or (200 if action_mode == "cartesian" else 150)
 
         with redirect_stdout(io.StringIO()):
             model, data, sim = m.make_simulation()
@@ -72,10 +106,15 @@ class GraspEnv(gym.Env):
         arm = self.arm
         self.act_idx = np.append(arm["act_ids"], arm["grip_act"])           # the 6 actuators we drive
         lo, hi = self.amap["lo"][self.act_idx], self.amap["hi"][self.act_idx]
-        self.delta = DELTA_FRAC * (hi - lo)
+        self.delta = DELTA_FRAC * (hi - lo)                                 # joint mode step sizes
+        self.jaw_delta = JAW_FRAC_CART * float(hi[-1] - lo[-1])             # cartesian mode jaw step
         jaw_joint = model.actuator_trnid[arm["grip_act"], 0]
         self.jaw_dof = int(model.jnt_dofadr[jaw_joint])
         self.dof_idx = np.append(arm["dof_adr"], self.jaw_dof)
+
+        self._jacp = np.zeros((3, model.nv))
+        self._jacr = np.zeros((3, model.nv))
+        self.tip_target = np.zeros(3)
 
         # Everything randomisation touches, so each reset can start from the nominal values.
         self.arm_geoms = [g for g in range(model.ngeom)
@@ -87,10 +126,15 @@ class GraspEnv(gym.Env):
             "gain": model.actuator_gainprm.copy(), "bias": model.actuator_biasprm.copy(),
         }
 
-        self.action_space = spaces.Box(-1.0, 1.0, shape=(6,), dtype=np.float32)
-        self.observation_space = spaces.Box(-np.inf, np.inf, shape=(OBS_DIM,), dtype=np.float32)
+        action_dim = 5 if action_mode == "cartesian" else 6
+        self.obs_dim = (40 if residual else 36) if action_mode == "cartesian" else 29
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(action_dim,), dtype=np.float32)
+        self.observation_space = spaces.Box(-np.inf, np.inf, shape=(self.obs_dim,), dtype=np.float32)
         self.name = self.objects[0]
         self.steps = 0
+        self.script = None
+        self.roll_base = 0.0
+        self.roll_offset = 0.0
 
     # Randomisation
 
@@ -137,6 +181,59 @@ class GraspEnv(gym.Env):
             return xy
         return base + np.array([-0.17 if base[0] > 0 else 0.17, 0.0])      # fallback: straight in front of the arm
 
+    # Cartesian control
+
+    def _clip_tip_target(self, target):
+        base = self.arm["base_xy"]
+        offset = target[:2] - base
+        r = float(np.linalg.norm(offset))
+        if r < 1e-9:
+            offset, r = np.array([-1.0, 0.0]) if base[0] > 0 else np.array([1.0, 0.0]), 1.0
+        r_clipped = float(np.clip(r, TIP_R_MIN, TIP_R_MAX))
+        xy = base + offset / r * r_clipped
+        return np.array([xy[0], xy[1], float(np.clip(target[2], TIP_Z_MIN, TIP_Z_MAX))])
+
+    def _ik_joints(self, target, roll):
+        """A few damped-least-squares IK iterations from the current joint targets.
+
+        The wrist roll is held at `roll` (the policy controls it directly, to line the jaw up with the object);
+        the other four joints place the fingertip and keep the gripper pitched. Returns those four angles.
+        """
+        model, scratch, arm = self.model, self.sim["scratch"], self.arm
+        q = np.clip(self.data.ctrl[arm["act_ids"]], arm["q_lo"], arm["q_hi"])
+        q[4] = roll
+        dofs = arm["dof_adr"][:4]
+        pitch = np.radians(pa.GRIPPER_PITCH_DEG)
+        for _ in range(IK_ITERS):
+            scratch.qpos[arm["qpos_adr"]] = q
+            mujoco.mj_kinematics(model, scratch)
+            mujoco.mj_comPos(model, scratch)
+            rotation = scratch.xmat[arm["ee_body"]].reshape(3, 3)
+            r = rotation @ arm["tip_local"]
+            pos_error = target - (scratch.xpos[arm["ee_body"]] + r)
+
+            forward = rotation @ arm["forward_local"]                      # keep the gripper pitched, like solve_ik
+            flat = np.array([forward[0], forward[1], 0.0])
+            norm = np.linalg.norm(flat)
+            if norm > 1e-6:
+                wanted = np.append(np.cos(pitch) * flat[:2] / norm, np.sin(pitch))
+                level_error = np.cross(forward, wanted)
+            else:
+                level_error = np.zeros(3)
+
+            mujoco.mj_jacBody(model, scratch, self._jacp, self._jacr, arm["ee_body"])
+            J_rot = self._jacr[:, dofs]
+            J_pos = self._jacp[:, dofs] - pa.skew(r) @ J_rot
+            J = np.vstack([J_pos, pa.LEVEL_WEIGHT * J_rot])
+            e = np.concatenate([pos_error, pa.LEVEL_WEIGHT * level_error])
+            J_pinv = J.T @ np.linalg.inv(J @ J.T + 0.04 ** 2 * np.eye(6))
+            dq = J_pinv @ e + (np.eye(4) - J_pinv @ J) @ (0.15 * (arm["seed_q"][:4] - q[:4]))
+            step = np.linalg.norm(dq)
+            if step > 0.25:
+                dq = dq * (0.25 / step)
+            q[:4] = np.clip(q[:4] + dq, arm["q_lo"][:4], arm["q_hi"][:4])
+        return q[:4]
+
     # Gym API
 
     def reset(self, seed=None, options=None):
@@ -145,6 +242,7 @@ class GraspEnv(gym.Env):
         self._randomize_physics()
 
         model, data, arm = self.model, self.data, self.arm
+        mujoco.mj_resetData(model, data)                                  # clears time and the solver's warm-start memory too
         for other in pa.OBJECT_SPECS:
             m.park_object(self.sim, other)
         m.reset_arms(model, data, self.amap)                              # everything at home, zero velocity
@@ -154,6 +252,8 @@ class GraspEnv(gym.Env):
 
         q0 = arm["seed_q"] + self.np_random.normal(0.0, 0.05, size=len(arm["seed_q"]))
         q0 = np.clip(q0, arm["q_lo"], arm["q_hi"])                        # default: upright, slightly different each time
+        if self.action_mode == "cartesian":
+            q0[4] = START_ROLL + self.np_random.normal(0.0, 0.15)
         if self.task == "grasp" and self.np_random.random() < self.pregrasp_prob:
             # Curriculum: start with the fingertip ~1.5 cm above the object, jaw open, so the policy
             # practises "lower, close, lift" often instead of almost never.
@@ -161,7 +261,10 @@ class GraspEnv(gym.Env):
             tip_target = np.array([xy[0] + jitter[0], xy[1] + jitter[1], pa.object_rest_z(self.name) + 0.035])
             q_hover, err = pa.solve_ik(model, self.sim["scratch"], arm, tip_target, arm["seed_q"])
             if err < 0.015:
+                roll = q0[4]
                 q0 = np.clip(q_hover, arm["q_lo"], arm["q_hi"])
+                if self.action_mode == "cartesian":
+                    q0[4] = roll
 
         jaw_open = self.amap["hi"][arm["grip_act"]]
         data.qpos[arm["qpos_adr"]] = q0
@@ -172,20 +275,41 @@ class GraspEnv(gym.Env):
         for _ in range(50):                                               # let everything settle
             mujoco.mj_step(model, data)
 
+        self.tip_target = pa.fingertip(data, arm).copy()                  # cartesian mode integrates from here
+        self.script = new_scripted_state()
+        self.roll_base = float(data.ctrl[arm["act_ids"][4]])           # residual roll offsets are measured from here
+        self.roll_offset = 0.0
         self.steps = 0
         return self._obs(), {}
 
     def step(self, action):
         action = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
-        data = self.data
+        policy_action = action
+        data, arm = self.data, self.arm
+        if self.residual:
+            approaching = self.script["phase"] in ("above", "down")           # roll is only adjustable until the jaw starts closing
+            action = scripted_action(self, self.script) + RESIDUAL_SCALE * action
+            if approaching:
+                self.roll_offset += ROLL_SMOOTH * (ROLL_OFFSET_MAX * policy_action[3] - self.roll_offset)
+            roll_goal = np.clip(self.roll_base + self.roll_offset, arm["q_lo"][4], arm["q_hi"][4])
+            action[3] = (roll_goal - data.ctrl[arm["act_ids"][4]]) / ROLL_STEP
+            action = np.clip(action, -1.0, 1.0)
         ctrl = data.ctrl.copy()
-        ctrl[self.act_idx] += action * self.delta
+        if self.action_mode == "cartesian":
+            self.tip_target = self._clip_tip_target(self.tip_target + action[:3] * MAX_STEP_XYZ)
+            roll_id = arm["act_ids"][4]
+            roll = float(np.clip(ctrl[roll_id] + action[3] * ROLL_STEP, arm["q_lo"][4], arm["q_hi"][4]))
+            ctrl[roll_id] = roll
+            ctrl[arm["act_ids"][:4]] = self._ik_joints(self.tip_target, roll)
+            ctrl[arm["grip_act"]] += action[4] * self.jaw_delta
+        else:
+            ctrl[self.act_idx] += action * self.delta
         data.ctrl[:] = pa.clamp_ctrl(self.amap, ctrl)
         for _ in range(SUBSTEPS):
             mujoco.mj_step(self.model, data)
         self.steps += 1
 
-        tip = pa.fingertip(data, self.arm)
+        tip = pa.fingertip(data, arm)
         obj = data.body(self.name).xpos.copy()
         dist = float(np.linalg.norm(tip - obj))
         lift = float(obj[2] - pa.object_rest_z(self.name))
@@ -201,11 +325,11 @@ class GraspEnv(gym.Env):
             lift_frac = float(np.clip(lift / 0.08, 0.0, 1.0)) if held else 0.0
             success = bool(held and lift > LIFT_NEEDED)
             # How far the jaw is commanded closed (0 = open, 1 = closed), rewarded only when the object is at the fingertip.
-            lo_j, hi_j = self.amap["lo"][self.arm["grip_act"]], self.amap["hi"][self.arm["grip_act"]]
-            closed = float((hi_j - data.ctrl[self.arm["grip_act"]]) / (hi_j - lo_j))
+            lo_j, hi_j = self.amap["lo"][arm["grip_act"]], self.amap["hi"][arm["grip_act"]]
+            closed = float((hi_j - data.ctrl[arm["grip_act"]]) / (hi_j - lo_j))
             close_bonus = closed if dist < 0.03 else 0.0
             reward = reach + 0.5 * close_bonus + 1.0 * float(held) + 5.0 * lift_frac
-        reward -= 0.005 * float(np.sum(action ** 2))                       # prefer smooth, small motions
+        reward -= 0.005 * float(np.sum(policy_action ** 2))                # prefer small corrections / smooth motions
 
         fell = bool(obj[2] < pa.TABLE_TOP_Z - 0.03)                        # knocked off the table
         if fell:
@@ -225,4 +349,65 @@ class GraspEnv(gym.Env):
         obj = data.body(self.name).xpos
         held = float(pa.gripper_holding(data, self.amap, self.side))
         lift = float(obj[2] - pa.object_rest_z(self.name))
-        return np.concatenate([q, qd, targets, tip, obj, obj - tip, [held, lift]]).astype(np.float32)
+        parts = [q, qd, targets, tip, obj, obj - tip, [held, lift]]
+        if self.action_mode == "cartesian":
+            parts.append(self.tip_target - tip)                            # how far the commanded fingertip leads the real one
+            w, x, y, z = data.body(self.name).xquat
+            yaw = np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+            # Object rotation about the vertical. The 4x versions repeat every 90 degrees (a cube looks the same).
+            parts.append([np.sin(yaw), np.cos(yaw), np.sin(4 * yaw), np.cos(4 * yaw)])
+        if self.residual:
+            parts.append([float(self.script["phase"] == p) for p in PHASES])      # which step of the script we are in
+        return np.concatenate(parts).astype(np.float32)
+
+
+# Hand-written demonstrator (used to seed SAC's replay memory, and as a baseline to beat)
+
+SCRIPT_DEPTH = 0.005      # scripted grasp: fingertip height above the object's centre when closing (m)
+SCRIPT_LIFT_SPEED = 1.0   # scripted grasp: fraction of the maximum lift speed
+
+
+def new_scripted_state():
+    return {"phase": "above", "t": 0}
+
+
+def scripted_action(env, state, noise=0.0):
+    """Hover above the object, descend, close the jaw, lift slowly, then hold still.
+
+    Works on the cartesian environment using ground-truth object positions. `state` is the dict from
+    new_scripted_state() (one per episode). `noise` is the standard deviation of Gaussian noise added to the
+    movement and roll actions, so that demonstrations are not all identical.
+    """
+    obj = env.data.body(env.name).xpos
+    rest = pa.object_rest_z(env.name)
+    tip = pa.fingertip(env.data, env.arm)
+    state["t"] += 1
+    phase = state["phase"]
+    action = np.zeros(5)
+
+    if phase in ("above", "down"):
+        goal = np.array([obj[0], obj[1], rest + (0.06 if phase == "above" else SCRIPT_DEPTH)])
+        action[:3] = np.clip((goal - env.tip_target) / MAX_STEP_XYZ, -1.0, 1.0)
+        action[4] = 1.0                                                    # jaw open
+        limit = 110 if phase == "above" else 50
+        if np.linalg.norm(tip - goal) < 0.006 or state["t"] > limit:
+            state["phase"], state["t"] = ("down" if phase == "above" else "close"), 0
+            if state["phase"] == "close":
+                state["hold"] = env.tip_target.copy()                      # remember where the grasp happens
+    elif phase == "close":
+        action[:3] = np.clip((state["hold"] - env.tip_target) / MAX_STEP_XYZ, -1.0, 1.0)   # stay put while closing
+        action[4] = -1.0
+        if state["t"] >= 25:
+            state["phase"], state["t"] = "lift", 0
+    else:                                                                  # lift straight up, then hold still
+        action[:2] = np.clip((state["hold"][:2] - env.tip_target[:2]) / MAX_STEP_XYZ, -1.0, 1.0)
+        action[4] = -1.0
+        if tip[2] < rest + 0.12 and "top" not in state:
+            action[2] = SCRIPT_LIFT_SPEED
+        else:
+            state.setdefault("top", float(env.tip_target[2]))
+            action[2] = np.clip((state["top"] - env.tip_target[2]) / MAX_STEP_XYZ, -1.0, 1.0)
+
+    if noise > 0:
+        action[:3] += env.np_random.normal(0.0, noise, size=3)        # movement noise only: roll noise hurts grasps
+    return np.clip(action, -1.0, 1.0)

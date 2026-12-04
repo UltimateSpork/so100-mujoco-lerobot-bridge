@@ -146,12 +146,9 @@ def _rgb_to_hsv(rgb):
 
 
 def plane_z(name):
-    """Top/center height of an object used for pixel-to-world ray intersection."""
+    """Height of the part of the object the camera sees (top face for boxes, centre for round things)."""
     cfg = pa.OBJECT_SPECS[name]
-    half = cfg.get("half")
-    shape = cfg.get("shape", "box" if isinstance(half, (list, tuple)) and len(half) >= 3 else "other")
-    extra = float(half[2]) if shape == "box" and isinstance(half, (list, tuple)) and len(half) >= 3 else 0.0
-    return pa.object_rest_z(name) + extra
+    return pa.TABLE_TOP_Z + 0.001 + cfg["view_frac"] * cfg["height"]
 
 def table_mask(cam_info):
     """Boolean mask covering the table surface plus a small margin."""

@@ -15,6 +15,7 @@ import agent as ag
 import vision as vis
 import objects as objs
 import hardware_bridge as hb
+import rl_grasp_bridge as rlgb
 
 MAX_AUTO_RETRIES = 2
 PROMPT = "> "
@@ -25,6 +26,10 @@ MAX_OBJECTS = 4
 RANDOM_YAW = True
 BRIDGE_DRY_RUN = False
 PREEMPTIVE_CHECK = os.environ.get("PREEMPTIVE_CHECK", "1") != "0"
+USE_RL_GRAB = os.environ.get("USE_RL_GRAB", "0") == "1"
+RL_GRAB_MODEL = os.environ.get("RL_GRAB_MODEL", "sac_resid_grasp")
+RL_GRAB_ACTION_MODE = os.environ.get("RL_GRAB_ACTION_MODE", "cartesian")
+RL_GRAB_RESIDUAL = os.environ.get("RL_GRAB_RESIDUAL", "1") != "0"
 
 # Environment Setup
 
@@ -422,6 +427,28 @@ def start_next_skill(sim):
             return
         sim["skills"].pop(0)
         positions = vis.believed_positions(sim)
+        if USE_RL_GRAB and skill["skill"] == "grab":
+            plan, messages = rlgb.plan_rl_grab(
+                sim["model"],
+                sim["data"],
+                sim["scratch"],
+                sim["amap"],
+                skill,
+                positions,
+                sim["data"].ctrl.copy(),
+                RL_GRAB_MODEL,
+                action_mode=RL_GRAB_ACTION_MODE,
+                residual=RL_GRAB_RESIDUAL,
+            )
+        else:
+            plan, messages = pa.plan_skill(
+                sim["model"],
+                sim["scratch"],
+                sim["amap"],
+                skill,
+                positions,
+                sim["data"].ctrl.copy(),
+            )
         plan, messages = pa.plan_skill(sim["model"], sim["scratch"], sim["amap"], skill, positions,
                                        sim["data"].ctrl.copy())
         for message in messages:
