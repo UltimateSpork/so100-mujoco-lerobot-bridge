@@ -449,8 +449,6 @@ def start_next_skill(sim):
                 positions,
                 sim["data"].ctrl.copy(),
             )
-        plan, messages = pa.plan_skill(sim["model"], sim["scratch"], sim["amap"], skill, positions,
-                                       sim["data"].ctrl.copy())
         for message in messages:
             print("[Plan] " + message)
         if plan is None:

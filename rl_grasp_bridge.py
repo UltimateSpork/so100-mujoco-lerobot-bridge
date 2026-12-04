@@ -190,6 +190,20 @@ def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
 
     _sync_scratch_from_live(model, scratch, data, amap, arm, obj_name, p_obj)
 
+    # Put the scratch arm in the same pose training episodes start from (upright, roll = START_ROLL, jaw open)
+    jaw_open = float(amap["hi"][arm["grip_act"]])
+    q_start = arm["seed_q"].copy()
+    q_start[4] = ge.START_ROLL
+    q_start = np.clip(q_start, arm["q_lo"], arm["q_hi"])
+    start_pose_ctrl = pa.make_ctrl(amap, start_ctrl, arm, q_start, jaw_open)
+    scratch.qpos[arm["qpos_adr"]] = q_start
+    scratch.qpos[arm["grip_qpos_adr"]] = jaw_open
+    scratch.qvel[:] = 0.0
+    scratch.ctrl[:] = start_pose_ctrl
+    mujoco.mj_forward(model, scratch)
+    for _ in range(50):                     # same settle as GraspEnv.reset
+        mujoco.mj_step(model, scratch)
+
     act_idx = np.append(arm["act_ids"], arm["grip_act"])
     lo, hi = amap["lo"][act_idx], amap["hi"][act_idx]
     joint_delta = ge.DELTA_FRAC * (hi - lo)
@@ -252,13 +266,16 @@ def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
             sampled_ctrls.append(scratch.ctrl.copy())
             break
 
-    keyframes = []
-    prev_q = start_ctrl[arm["act_ids"]].copy()
+    keyframes = [
+        pa.make_keyframe(start_pose_ctrl,
+                         pa.duration_for(start_ctrl[arm["act_ids"]], q_start, 0.8, 0.8),
+                         f"{side}: move to RL start pose")
+    ]
+    prev_q = q_start.copy()
+    replay_dt = 4 * step_dt                 # rollout samples every 4th step, so replay at the same speed
     for idx, c_vec in enumerate(sampled_ctrls):
-        q_next = c_vec[arm["act_ids"]]
-        dur = pa.duration_for(prev_q, q_next, 0.8, 0.08)
-        keyframes.append(pa.make_keyframe(c_vec, dur, f"{side}: rl grasp step {idx + 1}"))
-        prev_q = q_next
+        keyframes.append(pa.make_keyframe(c_vec, replay_dt, f"{side}: rl grasp step {idx + 1}"))
+        prev_q = c_vec[arm["act_ids"]].copy()
 
     # Append lift and carry-to-bin keyframes matching plan_grab_for_arm's carry contract
     n_in_bin = sum(1 for other in positions if other != obj_name and pa.in_bin(positions[other]))
@@ -273,6 +290,8 @@ def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
 
     q_lift, err_lift = pa.solve_ik(model, scratch, arm, lift_tip, prev_q)
     q_drop, err_drop = pa.solve_ik(model, scratch, arm, drop_hover_tip, q_lift)
+    q_lift[4] = prev_q[4]                   # don't let IK posture drift rotate the wrist while holding
+    q_drop[4] = prev_q[4]
     carry_time = max(1.2, float(np.linalg.norm(target_xy - cur_tip[:2])) / 0.08)
 
     keyframes.append(
