@@ -62,7 +62,7 @@ def connect(bridge):
 
     if bridge["dry_run"]:
         bridge["base"] = {k: 0.0 for k in keys}
-        print(f"[Bridge] DRY-RUN ({bridge['port']}, {bridge['robot_id']}): nothing will be sent")
+        #rint(f"[Bridge] DRY-RUN ({bridge['port']}, {bridge['robot_id']}): nothing will be sent")
     else:
         from lerobot.robots.so_follower import SO100Follower, SO100FollowerConfig
         config = SO100FollowerConfig(port=bridge["port"], id=bridge["robot_id"],
@@ -164,7 +164,7 @@ def step_from_mujoco_delta(bridge, delta_rad, grip_latched=False):
         if now - bridge["last_log"] >= LOG_INTERVAL_SEC:
             bridge["last_log"] = now
             summary = ", ".join(f"{k}={v:.1f}" for k, v in pose.items())
-            print(f"[Bridge Dry-Run] latched={grip_latched} | {summary}")
+            #print(f"[Bridge Dry-Run] latched={grip_latched} | {summary}")
 
 
 # Reading the real arm (not used yet: handy once the real arm becomes part of the training loop)
