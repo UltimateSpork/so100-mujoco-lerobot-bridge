@@ -24,7 +24,7 @@ SEED = None
 MIN_OBJECTS = 2
 MAX_OBJECTS = 4
 RANDOM_YAW = True
-BRIDGE_DRY_RUN = False
+BRIDGE_DRY_RUN = True
 PREEMPTIVE_CHECK = os.environ.get("PREEMPTIVE_CHECK", "1") != "0"
 USE_RL_GRAB = os.environ.get("USE_RL_GRAB", "0") == "1"
 RL_GRAB_MODEL = os.environ.get("RL_GRAB_MODEL", "sac_resid_grasp")

@@ -48,7 +48,9 @@ REACH_SUCCESS = 0.02     # "reach" counts as done when the fingertip is this clo
 LIFT_NEEDED = 0.04       # "grasp" counts as done when the object is this far off the table (m)
 NEAR = 0.05              # object must be this close to the fingertip to count as held (m)
 PREGRASP_PROB = 0.5      # in "grasp" episodes, this fraction starts with the fingertip just above the object
-
+SCRIPT_TOL_HOVER = 0.015   # the hover point doesn't need to be precise
+SCRIPT_TOL_DOWN = 0.010
+GRASP_PITCH_DEG = -75.0
 # Cartesian mode
 MAX_STEP_XYZ = 0.004     # fingertip target moves at most this far per step (m) = 0.08 m/s at 20 Hz.
                          # Faster lifts (0.24 m/s) threw the block out of the jaw in testing.
@@ -93,7 +95,7 @@ class GraspEnv(gym.Env):
         self.action_mode = action_mode
         self.objects = list(objects)
         self.randomize = randomize
-        self.max_steps = max_steps or (200 if action_mode == "cartesian" else 150)
+        self.max_steps = max_steps or (250 if action_mode == "cartesian" else 150)
 
         with redirect_stdout(io.StringIO()):
             model, data, sim = m.make_simulation()
@@ -203,7 +205,7 @@ class GraspEnv(gym.Env):
         q = np.clip(self.data.ctrl[arm["act_ids"]], arm["q_lo"], arm["q_hi"])
         q[4] = roll
         dofs = arm["dof_adr"][:4]
-        pitch = np.radians(pa.GRIPPER_PITCH_DEG)
+        pitch = np.radians(GRASP_PITCH_DEG)
         for _ in range(IK_ITERS):
             scratch.qpos[arm["qpos_adr"]] = q
             mujoco.mj_kinematics(model, scratch)
@@ -259,7 +261,12 @@ class GraspEnv(gym.Env):
             # practises "lower, close, lift" often instead of almost never.
             jitter = self.np_random.uniform(-0.01, 0.01, size=2)
             tip_target = np.array([xy[0] + jitter[0], xy[1] + jitter[1], pa.object_rest_z(self.name) + 0.035])
-            q_hover, err = pa.solve_ik(model, self.sim["scratch"], arm, tip_target, arm["seed_q"])
+            old_pitch = pa.GRIPPER_PITCH_DEG
+            pa.GRIPPER_PITCH_DEG = GRASP_PITCH_DEG
+            try:
+                q_hover, err = pa.solve_ik(model, self.sim["scratch"], arm, tip_target, arm["seed_q"])
+            finally:
+                pa.GRIPPER_PITCH_DEG = old_pitch
             if err < 0.015:
                 roll = q0[4]
                 q0 = np.clip(q_hover, arm["q_lo"], arm["q_hi"])
@@ -363,51 +370,50 @@ class GraspEnv(gym.Env):
 
 # Hand-written demonstrator (used to seed SAC's replay memory, and as a baseline to beat)
 
-SCRIPT_DEPTH = 0.005      # scripted grasp: fingertip height above the object's centre when closing (m)
-SCRIPT_LIFT_SPEED = 1.0   # scripted grasp: fraction of the maximum lift speed
+SCRIPT_DEPTH = 0.005    # scripted grasp: fingertip height above the object's centre when closing (m)
+SCRIPT_LIFT_SPEED = 1.0  # scripted grasp: fraction of the maximum lift speed
 
 
 def new_scripted_state():
     return {"phase": "above", "t": 0}
 
 
-def scripted_action(env, state, noise=0.0):
-    """Hover above the object, descend, close the jaw, lift slowly, then hold still.
-
-    Works on the cartesian environment using ground-truth object positions. `state` is the dict from
-    new_scripted_state() (one per episode). `noise` is the standard deviation of Gaussian noise added to the
-    movement and roll actions, so that demonstrations are not all identical.
-    """
-    obj = env.data.body(env.name).xpos
-    rest = pa.object_rest_z(env.name)
-    tip = pa.fingertip(env.data, env.arm)
+def scripted_step(tip, tip_target, obj_xy, rest, state):
+    """The scripted grasp as a pure function (no env access), shared by the env and the live sim."""
     state["t"] += 1
     phase = state["phase"]
     action = np.zeros(5)
 
     if phase in ("above", "down"):
-        goal = np.array([obj[0], obj[1], rest + (0.06 if phase == "above" else SCRIPT_DEPTH)])
-        action[:3] = np.clip((goal - env.tip_target) / MAX_STEP_XYZ, -1.0, 1.0)
+        goal = np.array([obj_xy[0], obj_xy[1], rest + (0.06 if phase == "above" else SCRIPT_DEPTH)])
+        action[:3] = np.clip((goal - tip_target) / MAX_STEP_XYZ, -1.0, 1.0)
         action[4] = 1.0                                                    # jaw open
         limit = 110 if phase == "above" else 50
-        if np.linalg.norm(tip - goal) < 0.006 or state["t"] > limit:
+        tol = SCRIPT_TOL_HOVER if phase == "above" else SCRIPT_TOL_DOWN
+        if np.linalg.norm(tip - goal) < tol or state["t"] > limit:
             state["phase"], state["t"] = ("down" if phase == "above" else "close"), 0
             if state["phase"] == "close":
-                state["hold"] = env.tip_target.copy()                      # remember where the grasp happens
+                state["hold"] = tip_target.copy()                          # remember where the grasp happens
     elif phase == "close":
-        action[:3] = np.clip((state["hold"] - env.tip_target) / MAX_STEP_XYZ, -1.0, 1.0)   # stay put while closing
+        action[:3] = np.clip((state["hold"] - tip_target) / MAX_STEP_XYZ, -1.0, 1.0)
         action[4] = -1.0
         if state["t"] >= 25:
             state["phase"], state["t"] = "lift", 0
     else:                                                                  # lift straight up, then hold still
-        action[:2] = np.clip((state["hold"][:2] - env.tip_target[:2]) / MAX_STEP_XYZ, -1.0, 1.0)
+        action[:2] = np.clip((state["hold"][:2] - tip_target[:2]) / MAX_STEP_XYZ, -1.0, 1.0)
         action[4] = -1.0
         if tip[2] < rest + 0.12 and "top" not in state:
             action[2] = SCRIPT_LIFT_SPEED
         else:
-            state.setdefault("top", float(env.tip_target[2]))
-            action[2] = np.clip((state["top"] - env.tip_target[2]) / MAX_STEP_XYZ, -1.0, 1.0)
+            state.setdefault("top", float(tip_target[2]))
+            action[2] = np.clip((state["top"] - tip_target[2]) / MAX_STEP_XYZ, -1.0, 1.0)
+    return action
 
+def scripted_action(env, state, noise=0.0):
+    """Hover above the object, descend, close the jaw, lift, then hold still (ground-truth object position)."""
+    obj = env.data.body(env.name).xpos
+    action = scripted_step(pa.fingertip(env.data, env.arm), env.tip_target, obj[:2],
+                           pa.object_rest_z(env.name), state)
     if noise > 0:
         action[:3] += env.np_random.normal(0.0, noise, size=3)        # movement noise only: roll noise hurts grasps
     return np.clip(action, -1.0, 1.0)

@@ -102,7 +102,7 @@ def _ik_cartesian_step(model, scratch, arm, target, roll, jacp, jacr):
     q = np.clip(scratch.ctrl[arm["act_ids"]], arm["q_lo"], arm["q_hi"])
     q[4] = roll
     dofs = arm["dof_adr"][:4]
-    pitch = np.radians(pa.GRIPPER_PITCH_DEG)
+    pitch = np.radians(ge.GRASP_PITCH_DEG)
 
     for _ in range(ge.IK_ITERS):
         scratch.qpos[arm["qpos_adr"]] = q
@@ -151,7 +151,8 @@ def _scripted_correction_target(scratch, arm, obj_name, tip_target, state):
         act[:3] = np.clip((goal - tip_target) / ge.MAX_STEP_XYZ, -1.0, 1.0)
         act[4] = 1.0
         limit = 110 if phase == "above" else 50
-        if np.linalg.norm(tip - goal) < 0.006 or state["t"] > limit:
+        tol = ge.SCRIPT_TOL_HOVER if phase == "above" else ge.SCRIPT_TOL_DOWN
+        if np.linalg.norm(tip - goal) < tol or state["t"] > limit:
             state["phase"], state["t"] = ("down" if phase == "above" else "close"), 0
             if state["phase"] == "close":
                 state["hold"] = tip_target.copy()
@@ -171,7 +172,6 @@ def _scripted_correction_target(scratch, arm, obj_name, tip_target, state):
 
     return np.clip(act, -1.0, 1.0)
 
-
 def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
                  model_path, action_mode="cartesian", residual=False, max_steps=200):
     """Roll out an RL grasp policy on a scratch copy, then append lift + carry-to-bin keyframes."""
@@ -187,7 +187,7 @@ def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
     side = _select_arm(skill, amap, p_obj, start_ctrl)
     arm = amap[side]
     policy = load_grasp_policy(model_path)
-
+    
     _sync_scratch_from_live(model, scratch, data, amap, arm, obj_name, p_obj)
 
     # Put the scratch arm in the same pose training episodes start from (upright, roll = START_ROLL, jaw open)
@@ -315,3 +315,19 @@ def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
         "reset_objects": False,
         "description": f"RL grab ({status}) {obj_name} and carry to bin with {side} arm",
     }, []
+
+
+class _ZeroPolicy:
+    """Stand-in for 'no learned correction': the scripted grasp runs untouched."""
+    def predict(self, obs, deterministic=True):
+        return np.zeros(5, dtype=np.float32), None
+
+
+def load_grasp_policy(model_path):
+    """Load and cache an SB3 SAC policy from disk (no path = zero correction)."""
+    if not model_path:
+        return _ZeroPolicy()
+    key = str(Path(model_path).resolve())
+    if key not in _MODEL_CACHE:
+        _MODEL_CACHE[key] = SAC.load(key, device="cpu")
+    return _MODEL_CACHE[key]
