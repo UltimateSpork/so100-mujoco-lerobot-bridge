@@ -164,7 +164,7 @@ def step_from_mujoco_delta(bridge, delta_rad, grip_latched=False):
         if now - bridge["last_log"] >= LOG_INTERVAL_SEC:
             bridge["last_log"] = now
             summary = ", ".join(f"{k}={v:.1f}" for k, v in pose.items())
-            print(f"[Bridge Dry-Run] latched={grip_latched} | {summary}")
+            #print(f"[Bridge Dry-Run] latched={grip_latched} | {summary}")
 
 
 # Reading the real arm (not used yet: handy once the real arm becomes part of the training loop)
