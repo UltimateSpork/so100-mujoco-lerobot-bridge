@@ -24,10 +24,10 @@ SEED = None
 MIN_OBJECTS = 2
 MAX_OBJECTS = 4
 RANDOM_YAW = True
-BRIDGE_DRY_RUN = True
+BRIDGE_DRY_RUN = False
 PREEMPTIVE_CHECK = os.environ.get("PREEMPTIVE_CHECK", "1") != "0"
 USE_RL_GRAB = os.environ.get("USE_RL_GRAB", "0") == "1"
-RL_GRAB_MODEL = os.environ.get("RL_GRAB_MODEL", "sac_resid_grasp")
+RL_GRAB_MODEL = os.environ.get("RL_GRAB_MODEL", "best_grasp_policy")
 RL_GRAB_ACTION_MODE = os.environ.get("RL_GRAB_ACTION_MODE", "cartesian")
 RL_GRAB_RESIDUAL = os.environ.get("RL_GRAB_RESIDUAL", "1") != "0"
 

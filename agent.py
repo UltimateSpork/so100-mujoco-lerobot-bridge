@@ -12,7 +12,10 @@ import llm
 import vision as vis
 
 MODEL = llm.DEFAULT_MODEL      # set OLLAMA_MODEL to something stronger than 3b (e.g. qwen2.5:7b)
-MAX_STEPS = 15
+MAX_STEPS = 30
+MAX_TEXT_NUDGES = 2
+import re
+from types import SimpleNamespace
 
 
 # Observation (always runs on the main/sim thread)
@@ -58,9 +61,10 @@ def observe(sim):
             attention.append(f"{side} arm is still holding {held[side]} in the air. "
                              f"Call release_gripper(arm='{side}') to drop it, then return_arm_home.")
         elif side in sim["grasped"] and g <= mid:
-            attention.append(f"{side} arm tried to grab {sim['grasped'][side]} but its gripper closed on "
-                             f"nothing (grasp failed). Call release_gripper and return_arm_home, "
-                             f"then look again and retry or use push_to_bin.")
+            attention.append(f"{side} arm tried to grab {sim['grasped'][side]} but its gripper closed on nothing "
+                 f"(grasp failed). Next: release_gripper, return_arm_home, get_scene, then grab_object "
+                 f"{sim['grasped'][side]} again (the object may have shifted) or push_to_bin it.")
+
     result = {"objects": objects, "arms": arms, "bin_radius": pa.BIN_RADIUS,
               "perception": "overhead camera, positions are estimates (a centimetre or two of error)"
                             if sim["vision_on"] else "ground truth"}
@@ -132,7 +136,8 @@ def _tool(name, description, props=None, required=None):
 
 
 OBJ = {"type": "string", "enum": list(pa.OBJECT_SPECS)}   # whole catalog; run_tool rejects ones not on the table
-ARM = {"type": "string", "enum": ["left", "right"]}
+#ARM = {"type": "string", "enum": ["left", "right"]}
+ARM = {"type": "string", "enum": list(pa.SIDES)}  
 
 TOOLS = [
     _tool("get_scene", "Look at the table with the overhead camera. Returns where each object is "
@@ -153,7 +158,7 @@ TOOLS = [
 ]
 
 SYSTEM = (
-    "You control a two-arm SO-ARM100 robot at a table with a circular bin. "
+    "You control a single SO-ARM100 robot at a table with a circular bin. "
     "You cannot read object positions directly: they come from an overhead camera. "
     "Achieve the user's task by calling tools, one at a time.\n"
     "Rules:\n"
@@ -162,8 +167,8 @@ SYSTEM = (
     "- Object positions are estimates. If an object is not visible, it may have fallen off the table or "
     "be hidden; look again before giving up.\n"
     "- If an action failed (object not in_bin, planner_log shows an error, an 'attention' message), try a "
-    "different arm or a different skill (e.g. grab instead of push). Do not repeat the same failing call "
-    "more than once.\n"
+    "a different skill (e.g. grab instead of push). Do not repeat the same failing call "
+    "more than twice.\n"
     "- After grab_object you must release_gripper, then return_arm_home.\n"
     "- An object that is held is NOT in the bin yet. If a result has an 'attention' field or an arm has "
     "'holding' set, follow it: release_gripper, then return_arm_home.\n"
@@ -174,8 +179,40 @@ SYSTEM = (
 
 # Executing a tool call
 
+TOOL_NAMES = {t["function"]["name"] for t in TOOLS}
+
+def _text_tool_calls(content):
+    """Fallback: pull {"name": ..., "arguments": {...}} out of a text reply (small models do this)."""
+    if not content:
+        return []
+    dec, calls, i = json.JSONDecoder(), [], 0
+    while True:
+        i = content.find("{", i)
+        if i < 0:
+            break
+        try:
+            obj, end = dec.raw_decode(content[i:])
+        except json.JSONDecodeError:
+            i += 1
+            continue
+        i += end
+        if isinstance(obj, dict) and obj.get("name") in TOOL_NAMES:
+            args = obj.get("arguments") or obj.get("parameters") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {}
+            calls.append(SimpleNamespace(function=SimpleNamespace(name=obj["name"], arguments=args)))
+    return calls
+
 def run_tool(bridge, name, args):
-    arm = args.get("arm") if args.get("arm") in pa.SIDES else None
+
+    req = args.get("arm")
+    if req and req not in pa.SIDES:
+        return {"error": f"arm {req!r} does not exist. Available arms: {pa.SIDES}. Omit 'arm' or use one of those."}
+    arm = req if req in pa.SIDES else None
+
 
     if name == "get_scene":
         return bridge_call(bridge, "look")
@@ -204,6 +241,13 @@ def run_tool(bridge, name, args):
         return bridge_call(bridge, "skill", {"skill": "reset"})
     return {"error": f"unknown tool {name}"}
 
+def _scene_fingerprint(result_dict):
+    """Snapshot observed object positions so retries aren't blocked when objects move."""
+    objs = (result_dict or {}).get("objects") or {}
+    return tuple(
+        (name, tuple(info["xy"]) if isinstance(info, dict) and info.get("xy") is not None else None)
+        for name, info in sorted(objs.items())
+    )
 
 # Agent loop (runs in its own thread)
 
@@ -216,6 +260,8 @@ def run_agent(task, bridge, model=MODEL):
                 {"role": "user", "content": task}]
     trace, success, summary = [], False, "Step limit reached."
     seen = {}
+    last_fp = None
+    text_nudges = 0
     finish_blocks = 0
     try:
         for _ in range(MAX_STEPS):
@@ -223,12 +269,22 @@ def run_agent(task, bridge, model=MODEL):
                                options={"temperature": 0})
             msg = resp.message
             messages.append(msg)
-            if not msg.tool_calls:
+            tool_calls = msg.tool_calls or _text_tool_calls(msg.content)
+            if not tool_calls:
+                if text_nudges < MAX_TEXT_NUDGES:
+                    text_nudges += 1
+                    messages.append({
+                        "role": "user",
+                        "content": "You replied with text only. Emit a real tool call to continue "
+                                   "(release_gripper / return_arm_home / get_scene / grab_object / push_to_bin), "
+                                   "or call finish(success, summary) if the task is done or impossible.",
+                    })
+                    continue
                 summary = msg.content or "Stopped without calling finish."
                 break
 
             done = False
-            for call in msg.tool_calls:
+            for call in tool_calls:
                 name, args = call.function.name, dict(call.function.arguments or {})
                 print(f"[Agent] {name}({args})")
                 if name == "finish":
@@ -251,6 +307,11 @@ def run_agent(task, bridge, model=MODEL):
                                        "Try something different or finish."}
                 else:
                     result = run_tool(bridge, name, args)
+                    if isinstance(result, dict) and "objects" in result:
+                        fp = _scene_fingerprint(result)
+                        if last_fp is not None and fp != last_fp:
+                            seen.clear()
+                        last_fp = fp
                 trace.append({"skill": name, "args": args})
                 messages.append({"role": "tool", "tool_name": name,
                                  "content": json.dumps(result)})

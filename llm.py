@@ -11,8 +11,6 @@ DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
 MEMORY_PATH = Path(__file__).resolve().parent / "memory_log.jsonl"
 
 
-# Memory
-
 def load_recent_episodes(limit=5, prompt_text=""):
     """Load episodes from memory_log.jsonl, prioritizing ones that share keywords with the prompt."""
     if not MEMORY_PATH.exists():
