@@ -38,8 +38,9 @@ def _wrap(a):
 
 class StrategyEnv(ge.GraspEnv):
     def __init__(self, objects=None, randomize=True, max_attempts=MAX_ATTEMPTS,
-                 pos_noise=0.004, yaw_noise=0.10):
+                 pos_noise=0.004, yaw_noise=0.10, action_scale=1.0):
         objects = list(objects or pa.OBJECT_SPECS)
+        self.action_scale = float(action_scale)   # <1 keeps the policy close to the scripted baseline
         super().__init__(task="grasp", objects=objects, randomize=randomize, pregrasp_prob=0.0,
                          action_mode="cartesian", residual=False)
         self.catalog = list(pa.OBJECT_SPECS)          # one-hot order; retrain if you add objects
@@ -149,7 +150,7 @@ class StrategyEnv(ge.GraspEnv):
         return self._strategy_obs(), {"object": self.name}
 
     def step(self, action):
-        action = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
+        action = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0) * self.action_scale
         pos0, yaw0 = self._truth()
         res = self._run_attempt(action)
         self.attempt += 1

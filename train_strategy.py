@@ -18,20 +18,20 @@ from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from strategy_env import StrategyEnv
 
 
-def env_factory(objects):
+def env_factory(objects, scale):
     def make():
-        return Monitor(StrategyEnv(objects=objects), info_keywords=("is_success",))
+        return Monitor(StrategyEnv(objects=objects, action_scale=scale), info_keywords=("is_success",))
     return make
 
 
 def train(args):
-    factories = [env_factory(args.objects) for _ in range(args.envs)]
+    factories = [env_factory(args.objects, args.action_scale) for _ in range(args.envs)]
     venv = SubprocVecEnv(factories) if args.envs > 1 else DummyVecEnv(factories)
     venv.seed(args.seed)
     if args.load:
         model = SAC.load(args.load, env=venv, device="cpu")
     else:
-        model = SAC("MlpPolicy", venv, gamma=0.9, learning_starts=500, batch_size=256,
+        model = SAC("MlpPolicy", venv, gamma=0.9, learning_starts=500, ent_coef="auto_0.05", batch_size=256,
                     policy_kwargs=dict(net_arch=[256, 256]), device="cpu", verbose=1, seed=args.seed)
     ckpt = CheckpointCallback(save_freq=max(1, 2000 // args.envs), save_path="rl_checkpoints",
                               name_prefix="sac_strategy")
@@ -44,7 +44,7 @@ def evaluate(args):
     model = None if args.baseline else SAC.load(args.load, device="cpu")
     rows = {}
     for name in args.objects:
-        env = StrategyEnv(objects=[name])
+        env = StrategyEnv(objects=[name], action_scale=args.action_scale)
         first, final, attempts, failed_first, recovered = 0, 0, 0, 0, 0
         for ep in range(args.episodes):
             obs, _ = env.reset(seed=args.seed + ep)
@@ -82,6 +82,8 @@ if __name__ == "__main__":
     ap.add_argument("--episodes", type=int, default=30)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--baseline", action="store_true")
+    ap.add_argument("--action-scale", type=float, default=0.4,
+                    help="multiplies the policy output; must match between train and eval")
     args = ap.parse_args()
     if args.mode == "eval" and not args.baseline and not args.load:
         ap.error("eval needs --load or --baseline")

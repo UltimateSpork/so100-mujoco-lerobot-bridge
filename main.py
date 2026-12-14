@@ -16,6 +16,7 @@ import vision as vis
 import objects as objs
 import hardware_bridge as hb
 import rl_grasp_bridge as rlgb
+import strategy_grasp_bridge as sgb
 
 MAX_AUTO_RETRIES = 2
 PROMPT = "> "
@@ -27,9 +28,12 @@ RANDOM_YAW = True
 BRIDGE_DRY_RUN = False
 PREEMPTIVE_CHECK = os.environ.get("PREEMPTIVE_CHECK", "1") != "0"
 USE_RL_GRAB = os.environ.get("USE_RL_GRAB", "0") == "1"
-RL_GRAB_MODEL = os.environ.get("RL_GRAB_MODEL", "best_grasp_policy")
+RL_GRAB_MODEL = os.environ.get("RL_GRAB_MODEL", "sac_strategy_v3")
 RL_GRAB_ACTION_MODE = os.environ.get("RL_GRAB_ACTION_MODE", "cartesian")
 RL_GRAB_RESIDUAL = os.environ.get("RL_GRAB_RESIDUAL", "1") != "0"
+RL_STRATEGY_SCALE = float(os.environ.get("RL_STRATEGY_SCALE", "0.4"))
+
+
 
 # Environment Setup
 
@@ -291,6 +295,8 @@ def reset_objects(sim, randomize=True):
     sim["belief"], sim["visible"] = {}, {}
     sync_belief(sim)
     sim["grasped"].clear()
+    sim["strategy_history"].clear()
+    sim["strategy_last"].clear()
     print("[World] objects placed " + ("randomly" if randomize else "at default positions") +
           " (hidden from the robot): " +
           ", ".join(n + " (" + format(layout[n][0], ".3f") + ", " + format(layout[n][1], ".3f") + ")"
@@ -360,6 +366,8 @@ def make_sim(model, data, amap):
         "last_image": None,
         "grasped": {},                     # {arm: object} what each arm last tried to pick up
         "grip_latch": {},
+        "strategy_history": {},
+        "strategy_last": {},
     }
 
 
@@ -417,6 +425,14 @@ def handle_prompt(sim, text):
 
     submit_skills(sim, skills)
 
+def get_object_yaw(sim, obj_name):
+    """Extract object yaw (rad) around Z from MuJoCo state (or believed yaw if provided)."""
+    believed_yaw = (sim.get("belief_yaw") or {}).get(obj_name)
+    if believed_yaw is not None:
+        return float(believed_yaw)
+    body = sim["data"].body(obj_name)
+    w, x, y, z = body.xquat
+    return float(np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z)))
 
 def start_next_skill(sim):
     """Plan the next skill in the queue and start playing it. If none are left, start settling."""
@@ -428,7 +444,11 @@ def start_next_skill(sim):
         sim["skills"].pop(0)
         positions = vis.believed_positions(sim)
         if USE_RL_GRAB and skill["skill"] == "grab":
-            plan, messages = rlgb.plan_rl_grab(
+            obj_name = skill["object"]
+            hist = sim["strategy_history"].get(obj_name, [])
+            attempt = int(skill.get("attempt", len(hist)))
+            seen_yaw = get_object_yaw(sim, obj_name)
+            plan, messages = sgb.plan_strategy_grab(
                 sim["model"],
                 sim["data"],
                 sim["scratch"],
@@ -436,10 +456,18 @@ def start_next_skill(sim):
                 skill,
                 positions,
                 sim["data"].ctrl.copy(),
-                RL_GRAB_MODEL,
-                action_mode=RL_GRAB_ACTION_MODE,
-                residual=RL_GRAB_RESIDUAL,
+                model_path=RL_GRAB_MODEL,
+                action_scale=RL_STRATEGY_SCALE,
+                seen_yaw=seen_yaw,
+                attempt=attempt,
+                history=hist,
             )
+            if plan is not None and "strategy_params" in plan:
+                sim["strategy_last"][obj_name] = {
+                    "params": plan["strategy_params"],
+                    "xy": positions[obj_name][:2].copy(),
+                    "yaw": seen_yaw,
+                }
         else:
             plan, messages = pa.plan_skill(
                 sim["model"],
@@ -544,11 +572,28 @@ def check_and_replan(sim, fresh=False):
     if len(missing) > 0 and sim["retries"] < MAX_AUTO_RETRIES:
         sim["retries"] = sim["retries"] + 1
         print("[Replan] attempt " + str(sim["retries"]) + "/" + str(MAX_AUTO_RETRIES) +
-              ": pushing again: " + ", ".join(missing))
+              ": retrying: " + ", ".join(missing))
         sim["skills"] = []
         for name in missing:
-            sim["skills"].append({"skill": "push", "object": name, "arm": None, "follow": 0.0,
-                                  "attempt": sim["retries"]})
+            if USE_RL_GRAB and name in sim["strategy_last"]:
+                prev = sim["strategy_last"][name]
+                xy1 = positions[name][:2]
+                yaw1 = get_object_yaw(sim, name)
+                disp = xy1 - prev["xy"]
+                dyaw = sgb._wrap(yaw1 - prev["yaw"])
+                outcome = "knocked" if (np.linalg.norm(disp) > 0.015 or abs(dyaw) > 0.4) else "empty"
+                slot = sgb.make_history_slot(prev["params"]["scaled_action"], outcome, disp, dyaw, max_lift=0.0)
+                hist = sim["strategy_history"].setdefault(name, [])
+                hist.insert(0, slot)
+                del hist[2:]
+                sim["skills"].extend([
+                    {"skill": "drop", "arm": None},
+                    {"skill": "return", "arm": None},
+                    {"skill": "grab", "object": name, "arm": None, "follow": 0.0, "attempt": sim["retries"]},
+                ])
+            else:
+                sim["skills"].append({"skill": "push", "object": name, "arm": None, "follow": 0.0,
+                                      "attempt": sim["retries"]})
         start_next_skill(sim)
         return
 

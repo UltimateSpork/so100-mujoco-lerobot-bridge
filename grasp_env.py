@@ -38,7 +38,6 @@ import mujoco
 import numpy as np
 from gymnasium import spaces
 
-import main as m
 import planner_actuators as pa
 
 SUBSTEPS = 25            # physics steps per env step: 25 * 0.002 s = 20 Hz control
@@ -372,6 +371,8 @@ class GraspEnv(gym.Env):
 
 SCRIPT_DEPTH = 0.005    # scripted grasp: fingertip height above the object's centre when closing (m)
 SCRIPT_LIFT_SPEED = 1.0  # scripted grasp: fraction of the maximum lift speed
+
+import main as m
 
 
 def new_scripted_state():
