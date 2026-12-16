@@ -4,6 +4,15 @@ from pathlib import Path
 
 import numpy as np
 
+JOINT_SIGN = {
+    "shoulder_pan.pos": -1.0,   # set to -1.0 cause physical pan is inverted vs MuJoCo
+    "shoulder_lift.pos": 1.0,
+    "elbow_flex.pos": 1.0,
+    "wrist_flex.pos": 1.0,
+    "wrist_roll.pos": 1.0,
+    "gripper.pos": 1.0,
+}
+
 # Joint name in the simulator -> action key of the real arm.
 SIM_TO_ACTION_KEY = {
     "Rotation": "shoulder_pan.pos",
@@ -145,7 +154,8 @@ def step_from_mujoco_delta(bridge, delta_rad, grip_latched=False):
     goal = {}
     for i, joint in enumerate(bridge["joint_names"]):
         key = SIM_TO_ACTION_KEY[joint]
-        offset = float(np.degrees(delta_rad[i]))
+        sign = JOINT_SIGN.get(key, 1.0)
+        offset = float(np.degrees(delta_rad[i])) * sign
         if key == "gripper.pos" and grip_latched:
             offset = min(offset, GRIPPER_LATCH_MAX_DEG)
         limit = MAX_OFFSET_DEG[key]
