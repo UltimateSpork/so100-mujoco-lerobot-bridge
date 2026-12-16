@@ -104,9 +104,11 @@ def _clip_tip_target(arm, target):
     r = float(np.linalg.norm(offset))
     if r < 1e-9:
         offset, r = (np.array([-1.0, 0.0]) if base[0] > 0 else np.array([1.0, 0.0])), 1.0
-    r_clipped = float(np.clip(r, ge.TIP_R_MIN, ge.TIP_R_MAX))
-    xy = base + offset / r * r_clipped
-    return np.array([xy[0], xy[1], float(np.clip(target[2], ge.TIP_Z_MIN, ge.TIP_Z_MAX))])
+    safeMaxR = min(float(ge.TIP_R_MAX), 0.24)
+    safeMinZ = max(float(ge.TIP_Z_MIN), float(pa.TABLE_TOP_Z) + 0.018)
+    rClipped = float(np.clip(r, ge.TIP_R_MIN, safeMaxR))
+    xy = base + offset / r * rClipped
+    return np.array([xy[0], xy[1], float(np.clip(target[2], safeMinZ, ge.TIP_Z_MAX))])
 
 
 def _ik_cartesian_step(model, scratch, arm, target, roll, jacp, jacr):

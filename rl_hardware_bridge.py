@@ -163,11 +163,26 @@ def execute_single_attempt_on_hardware(rl_hw, obj_name, seen_xy, seen_yaw, attem
     rest_shifted = params["rest_shifted"]
     ctrl_dt = ge.SUBSTEPS * model.opt.timestep  # 20 Hz control loop matching GraspEnv
 
+    descentGraceSteps = 0
+    maxDescentGrace = 35
+    targetGraspZ = float(rest_shifted + ge.SCRIPT_DEPTH)
+
     for step_idx in range(se.ATTEMPT_STEP_LIMIT):
         t0 = time.monotonic()
         tip = pa.fingertip(data, arm)
         prev = state["phase"]
         act = ge.scripted_step(tip, tip_target, grasp_xy, rest_shifted, state)
+
+        if prev == "down" and state["phase"] == "close":
+            stillHigh = float(tip[2]) > targetGraspZ + 0.015
+            if stillHigh and descentGraceSteps < maxDescentGrace:
+                state["phase"] = "down"
+                state["t"] = min(state["t"], 45)
+                descentGraceSteps += 1
+                act[4] = 1.0
+                downGoal = np.array([grasp_xy[0], grasp_xy[1], targetGraspZ])
+                act[:3] = np.clip((downGoal - tip_target) / ge.MAX_STEP_XYZ, -1.0, 1.0)
+
         roll_now = float(data.ctrl[arm["act_ids"][4]])
         if prev == "above" and state["phase"] == "down" and abs(roll_goal - roll_now) > 0.08 and step_idx < 150:
             state["phase"], state["t"] = "above", 0
