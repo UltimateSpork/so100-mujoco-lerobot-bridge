@@ -29,14 +29,14 @@ JOINT_SIGN = {
 MAX_OFFSET_DEG = {
     "shoulder_pan.pos": 75.0,
     "shoulder_lift.pos": 95.0,
-    "elbow_flex.pos": 95.0,
+    "elbow_flex.pos": 88.0,
     "wrist_flex.pos": 75.0,
     "wrist_roll.pos": 90.0,
     "gripper.pos": 45.0,
 }
 
 GRIPPER_LATCH_MAX_DEG = 25.0    # while the gripper is latched on an object, never squeeze past this
-MAX_STEP_DEG = 4.0              # max change per joint per tick (this is also the speed limit)
+MAX_STEP_DEG = 3.0              # max change per joint per tick (this is also the speed limit)
 LOG_INTERVAL_SEC = 0.5          # dry-run / telemetry file log rate
 
 DEFAULT_PORT = os.environ.get("SO100_PORT", "COM5")
