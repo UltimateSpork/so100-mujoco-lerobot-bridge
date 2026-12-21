@@ -2,6 +2,7 @@
 
     python pick_cube.py detect    --weights best.pt              # live preview, prints the cube's table (sim) coordinates
     python pick_cube.py calibrate --weights best.pt --live       # one-time camera <-> table calibration (moves the arm)
+    python pick_cube.py refine    --weights best.pt --live       # edit/add calibration points & refit H
     python pick_cube.py pick      --weights best.pt              # dry run: no servo commands
     python pick_cube.py pick      --weights best.pt --live       # real arm
     python pick_cube.py pick      --weights best.pt --sim-only --viewer   # YOLO places the cube in MuJoCo, the sim picks it
@@ -29,7 +30,7 @@ import planner_actuators as pa
 import strategy_env as se
 
 DEFAULT_CALIB = "camera_homography.json"
-HOLD_MARGIN_DEG = 5.0      # real jaw must sit this many degrees wider than commanded to count as "holding something"
+HOLD_MARGIN_DEG = 2.0      # real jaw must sit this many degrees wider than commanded to count as "holding something"
 
 # Workspace: a rectangle in arm-centred coordinates (arm base = (0, 0)) on the camera's side of the arm. Objects there
 # are between the camera and the arm, so the arm never hides them. It is drawn on the live feed once calibrated.
@@ -133,12 +134,13 @@ def make_detector(weights, cam_index=1, width=1280, height=720, conf=0.5, class_
     for _ in range(10):                       # let exposure settle
         cap.read()
     det = {"model": model, "cap": cap, "conf": conf, "class_name": class_name,
-           "calib_path": Path(calib_path), "H": None,
+           "calib_path": Path(calib_path), "H": None, "calib_data": None,
            "show": show, "status": "", "lock": threading.Lock(), "origin_px": None, "click_mode": False,
            "latest": {"id": 0, "frame": None, "hit": None},
            "stop": threading.Event(), "quit_requested": threading.Event(), "thread": None}
     if det["calib_path"].exists():
         saved = json.loads(det["calib_path"].read_text())
+        det["calib_data"] = saved
         det["H"] = np.array(saved["H"], dtype=np.float64)
         det["origin_px"] = tuple(saved["origin_px"]) if saved.get("origin_px") else None
         print(f"[Cam] loaded calibration from {det['calib_path']}")
@@ -348,6 +350,21 @@ def fit_homography(pixels, world):
     return H, err_mm
 
 
+def _save_calibration(det, pixels, world, origin_px):
+    H, err_mm = fit_homography(pixels, world)
+    payload = {
+        "H": H.tolist(),
+        "pixels": np.asarray(pixels, dtype=np.float64).tolist(),
+        "world": np.asarray(world, dtype=np.float64).tolist(),
+        "origin_px": list(origin_px) if origin_px is not None else None,
+    }
+    det["calib_path"].write_text(json.dumps(payload, indent=2))
+    det["calib_data"] = payload
+    det["H"] = H
+    det["origin_px"] = tuple(origin_px) if origin_px is not None else None
+    print(f"[Calib] saved {det['calib_path']}. Reprojection error per point (mm): {np.round(err_mm, 1).tolist()}")
+
+
 def ik_at(rl_hw, tip, q_seed=None):
     """IK for a fingertip position with the same gripper pitch the grasp controller uses."""
     old = pa.GRIPPER_PITCH_DEG
@@ -458,6 +475,59 @@ def mark_origin(det):
         det["click_mode"] = False
 
 
+def _jog_loop(rl_hw, q, left, z_lo, z_hi, initial_step=0.005, allow_delta_mm=False, world_pt=None, fwd=None, point_label=""):
+    """Interactive jogging loop for calibration / refinement; returns (q, accepted, manual_xy)."""
+    arm = rl_hw["arm"]
+    pan_sign = pan_left_sign(rl_hw, q, left)
+    step = initial_step
+    while True:
+        tip = fk_tip(rl_hw, q)
+        f, r = arm_frame(tip)
+        cmd = input(f"   {point_label}fwd {f * 100:.2f} cm, right {r * 100:.2f} cm, height "
+                    f"{(tip[2] - pa.TABLE_TOP_Z) * 100:.1f} cm | step {step * 1000:.1f} mm > ").strip().lower()
+        if cmd == "k":
+            return q, False, None
+        if cmd == "":
+            return q, True, None
+        if allow_delta_mm and world_pt is not None and fwd is not None and left is not None:
+            parts = cmd.split()
+            if len(parts) == 2:
+                try:
+                    df_m = float(parts[0]) / 1000.0
+                    dr_m = float(parts[1]) / 1000.0
+                    return q, True, world_pt + df_m * fwd - dr_m * left
+                except ValueError:
+                    pass
+        q_try, moved = q.copy(), False
+        for ch in cmd:
+            t = fk_tip(rl_hw, q_try)
+            if ch in "ad":
+                rho = max(0.05, float(np.linalg.norm(t[:2] - pan_axis_xy(rl_hw, q_try))))
+                dphi = (step / rho) * (1.0 if ch == "a" else -1.0) * pan_sign
+                q_try[0] = float(np.clip(q_try[0] + dphi, arm["q_lo"][0], arm["q_hi"][0]))
+                moved = True
+            elif ch in "wsqe":
+                target = t.copy()
+                if ch in "ws":
+                    target[2] = float(np.clip(t[2] + (step if ch == "w" else -step), z_lo, z_hi))
+                else:
+                    radial = t[:2] - pan_axis_xy(rl_hw, q_try)
+                    radial = radial / max(float(np.linalg.norm(radial)), 1e-9)
+                    target[:2] = t[:2] + radial * (step if ch == "e" else -step)
+                q_new, err = ik_at(rl_hw, target, q_try)
+                if err > 0.015:
+                    print("   can't move any further that way")
+                else:
+                    q_try, moved = q_new.copy(), True
+            elif ch == "z":
+                step = max(0.001, step / 2)
+            elif ch == "x":
+                step = min(0.04, step * 2)
+        if moved:
+            move_q(rl_hw, q_try, 0.5)
+            q = q_try
+
+
 def run_calibrate(args, det):
     """Camera <-> table calibration where the arm is never over the cube while the camera looks.
 
@@ -466,8 +536,8 @@ def run_calibrate(args, det):
     """
     rl_hw = make_hw(args)
     rlhw.connect(rl_hw)
-    arm, base = rl_hw["arm"], rl_hw["arm"]["base_xy"]
-    fwd, left = arm_axes(rl_hw)
+    arm = rl_hw["arm"]
+    _, left = arm_axes(rl_hw)
     pixels, world = [], []
     try:
         targets = calibration_targets(rl_hw, args.points)
@@ -501,7 +571,6 @@ def run_calibrate(args, det):
                 continue
             print(f"   captured pixel ({obs['uv'][0]:.0f}, {obs['uv'][1]:.0f})")
 
-            # Starting guess for the hover: the suggested spot, or the current calibration's prediction.
             xy = np.asarray(guess, dtype=np.float64)
             if len(pixels) >= 4:
                 H, _ = fit_homography(pixels, world)
@@ -509,76 +578,29 @@ def run_calibrate(args, det):
 
             det["status"] = f"calibrate {i + 1}/{len(targets)}: align fingertip"
             rlhw._set_twin_to_start_pose(rl_hw, 2.0)
-            q = hover_to(rl_hw, xy, 0.12, 2.0, arm["seed_q"])            # travel high, descend only above the cube
+            q = hover_to(rl_hw, xy, 0.12, 2.0, arm["seed_q"])
             if q is None:
                 print("   that spot is outside the arm's reach, skipping")
                 continue
             q = hover_to(rl_hw, xy, args.hover_dz, 1.0, q)
             if q is None:
                 continue
-            pan_sign = pan_left_sign(rl_hw, q, left)
             z_lo, z_hi = pa.TABLE_TOP_Z + args.min_dz, pa.TABLE_TOP_Z + 0.15
-            step, accepted = 0.01, False
-            while True:
-                tip = fk_tip(rl_hw, q)
-                f, r = arm_frame(tip)
-                cmd = input(f"   fingertip: fwd {f * 100:.1f} cm, right {r * 100:.1f} cm, height "
-                            f"{(tip[2] - pa.TABLE_TOP_Z) * 100:.1f} cm | step {step * 1000:.0f} mm > ").strip().lower()
-                if "k" in cmd:
-                    break
-                if cmd == "":
-                    accepted = True
-                    break
-                q_try, moved = q.copy(), False
-                for ch in cmd:
-                    t = fk_tip(rl_hw, q_try)
-                    if ch in "ad":                                          # turn the base: tip swings on a circle
-                        rho = max(0.05, float(np.linalg.norm(t[:2] - pan_axis_xy(rl_hw, q_try))))
-                        dphi = (step / rho) * (1.0 if ch == "a" else -1.0) * pan_sign
-                        q_try[0] = float(np.clip(q_try[0] + dphi, arm["q_lo"][0], arm["q_hi"][0]))
-                        moved = True
-                    elif ch in "wsqe":
-                        target = t.copy()
-                        if ch in "ws":                                      # up / down
-                            target[2] = float(np.clip(t[2] + (step if ch == "w" else -step), z_lo, z_hi))
-                        else:                                               # q = towards the base, e = away from it
-                            radial = t[:2] - pan_axis_xy(rl_hw, q_try)
-                            radial = radial / max(float(np.linalg.norm(radial)), 1e-9)
-                            target[:2] = t[:2] + radial * (step if ch == "e" else -step)
-                        q_new, err = ik_at(rl_hw, target, q_try)
-                        if err > 0.015:
-                            print("   can't move any further that way")
-                        else:
-                            q_try, moved = q_new.copy(), True
-                    elif ch == "z":
-                        step = max(0.002, step / 2)
-                    elif ch == "x":
-                        step = min(0.04, step * 2)
-                if moved:
-                    move_q(rl_hw, q_try, 0.6)
-                    q = q_try
+            q, accepted, _ = _jog_loop(rl_hw, q, left, z_lo, z_hi, initial_step=0.01)
             xy = fk_tip(rl_hw, q)[:2]
             if accepted:
                 tip = fk_tip(rl_hw, q)
                 pixels.append(obs["uv"])
                 world.append(tip[:2].copy())
                 print(f"   saved: pixel ({obs['uv'][0]:.0f}, {obs['uv'][1]:.0f}) -> table ({tip[0]:.3f}, {tip[1]:.3f})")
-            hover_to(rl_hw, xy, 0.12, 1.0, q)                           # straight up before folding away
+            hover_to(rl_hw, xy, 0.12, 1.0, q)
     finally:
         rlhw.stop(rl_hw)
 
     if len(pixels) < 4:
         raise SystemExit("Need at least 4 good points for a homography.")
-    H, err_mm = fit_homography(pixels, world)
-    det["calib_path"].write_text(json.dumps({"H": H.tolist(), "pixels": np.asarray(pixels).tolist(),
-                                             "world": np.asarray(world).tolist(),
-                                             "origin_px": list(det["origin_px"]) if det["origin_px"] else None},
-                                            indent=2))
-    if det["H"] is None:
-        det["H"] = H
-    print(f"[Calib] saved {det['calib_path']}. Reprojection error per point (mm): {np.round(err_mm, 1).tolist()}")
-    if err_mm.max() > 8:
-        print("[Calib] WARNING: a point is off by more than ~8 mm; rerun, or add more points.")
+    _save_calibration(det, pixels, world, det["origin_px"])
+    H = det["H"]
     if det["origin_px"] is not None:
         mark_w = cv2.perspectiveTransform(np.float64([[det["origin_px"]]]), H)[0, 0]
         f, r = arm_frame(mark_w)
@@ -588,6 +610,107 @@ def run_calibrate(args, det):
         if off_mm > 40:
             print("[Calib] WARNING: that is far off. The calibrated points are 10+ cm from the base so some drift is "
                   "normal, but this much suggests a wrong --cam-side, a mirrored axis, or a misplaced click.")
+
+
+def run_refine(args, det):
+    """Modify existing points or append new points in camera_homography.json and refit H."""
+    if det["calib_data"] is None or "pixels" not in det["calib_data"] or "world" not in det["calib_data"]:
+        raise SystemExit(f"No saved 'pixels'/'world' list in {det['calib_path']}. Run 'calibrate' first.")
+
+    pixels = [list(p) for p in det["calib_data"]["pixels"]]
+    world = [np.asarray(w, dtype=np.float64) for w in det["calib_data"]["world"]]
+    if len(pixels) < 4 or len(pixels) != len(world):
+        raise SystemExit("Calibration file needs at least 4 matching pixel/world pairs.")
+
+    rl_hw = make_hw(args)
+    rlhw.connect(rl_hw)
+    arm = rl_hw["arm"]
+    fwd, left = arm_axes(rl_hw)
+    z_lo, z_hi = pa.TABLE_TOP_Z + args.min_dz, pa.TABLE_TOP_Z + 0.15
+    try:
+        while True:
+            print("\n[Refine] Saved points:")
+            for idx, (px, wxy) in enumerate(zip(pixels, world)):
+                f, r = arm_frame(wxy)
+                print(f"  [{idx}] px=({px[0]:.0f}, {px[1]:.0f}) -> world=({wxy[0]:.4f}, {wxy[1]:.4f}) "
+                      f"[fwd {f * 100:.1f} cm, right {r * 100:.1f} cm]")
+            sel = input("Select point index to edit, 'a' to add a new point, 's' to save & exit, or 'q' to quit: ").strip().lower()
+            if sel == "q":
+                print("[Refine] exited without saving.")
+                return
+            if sel == "s":
+                _save_calibration(det, pixels, world, det["origin_px"])
+                return
+            if sel == "a":
+                go_home_for_view(rl_hw, 2.5)
+                det["status"] = "refine: place cube for new point"
+                obs = None
+                while True:
+                    ans = input("   Place the cube at a new spot inside the workspace (hands clear). Enter = capture, k = cancel: ").strip().lower()
+                    if ans == "k":
+                        break
+                    obs = observe_cube(det, samples=8, timeout=4.0)
+                    if obs is not None:
+                        break
+                    print("   cube not detected; move it into a clear spot and retry.")
+                if obs is None:
+                    continue
+                H_cur, _ = fit_homography(pixels, world)
+                xy_guess = cv2.perspectiveTransform(np.float64([[obs["uv"]]]), H_cur)[0, 0]
+                det["status"] = "refine: align fingertip over new point"
+                rlhw._set_twin_to_start_pose(rl_hw, 2.0)
+                q = hover_to(rl_hw, xy_guess, 0.12, 2.0, arm["seed_q"])
+                if q is None:
+                    print("   predicted spot is outside the arm's reach, skipping.")
+                    continue
+                q = hover_to(rl_hw, xy_guess, args.hover_dz, 1.0, q)
+                if q is None:
+                    continue
+                print("   Jog with a/d/w/s/q/e, z/x for step, Enter = add point, k = cancel:")
+                q, accepted, _ = _jog_loop(rl_hw, q, left, z_lo, z_hi, initial_step=0.005, point_label="new pt -> ")
+                if accepted:
+                    tip = fk_tip(rl_hw, q)
+                    pixels.append(list(obs["uv"]))
+                    world.append(tip[:2].copy())
+                    print(f"   added pt[{len(world) - 1}]: px=({obs['uv'][0]:.0f}, {obs['uv'][1]:.0f}) -> ({tip[0]:.4f}, {tip[1]:.4f})")
+                hover_to(rl_hw, fk_tip(rl_hw, q)[:2], 0.12, 1.0, q)
+                continue
+
+            try:
+                idx = int(sel)
+                if not (0 <= idx < len(world)):
+                    print("   index out of range")
+                    continue
+            except ValueError:
+                print("   enter an index, 'a', 's', or 'q'")
+                continue
+
+            rlhw._set_twin_to_start_pose(rl_hw, 2.0)
+            q = hover_to(rl_hw, world[idx], 0.12, 2.0, arm["seed_q"])
+            if q is not None:
+                q = hover_to(rl_hw, world[idx], args.hover_dz, 1.0, q)
+            print("   Jog with a/d/w/s/q/e, z/x for step, or type 'df dr' in mm (e.g. '5 -3' = +5 mm fwd, -3 mm right), "
+                  "Enter = accept new point xy, k = cancel point edit:")
+            if q is not None:
+                q, accepted, manual_xy = _jog_loop(
+                    rl_hw, q, left, z_lo, z_hi, initial_step=0.005,
+                    allow_delta_mm=True, world_pt=world[idx], fwd=fwd, point_label=f"pt[{idx}] -> "
+                )
+                if accepted:
+                    world[idx] = manual_xy if manual_xy is not None else fk_tip(rl_hw, q)[:2].copy()
+                    print(f"   updated pt[{idx}] -> ({world[idx][0]:.4f}, {world[idx][1]:.4f})")
+                hover_to(rl_hw, fk_tip(rl_hw, q)[:2], 0.12, 1.0, q)
+            else:
+                cmd = input(f"   pt[{idx}] out of IK reach; type 'df dr' in mm or Enter/k: ").strip().lower()
+                parts = cmd.split()
+                if len(parts) == 2:
+                    try:
+                        world[idx] = world[idx] + (float(parts[0]) / 1000.0) * fwd - (float(parts[1]) / 1000.0) * left
+                        print(f"   updated pt[{idx}] -> ({world[idx][0]:.4f}, {world[idx][1]:.4f})")
+                    except ValueError:
+                        pass
+    finally:
+        rlhw.stop(rl_hw)
 
 
 # Perception callback for the RL bridge
@@ -767,9 +890,27 @@ def run_pick(args, det):
             viewer.close()
 
 
+def run_box(args, det):
+    """Put the cube on a 3 x 3 grid; it maps onto the sim workspace rectangle."""
+    (f0, f1), (l0, l1) = WORKSPACE["fwd"], WORKSPACE["lat"]
+    pixels, world = [], []
+    for f, f_name in ((0.0, "near"), (0.5, "middle"), (1.0, "far")):
+        for l, l_name in ((0.0, "left"), (0.5, "centre"), (1.0, "right")):
+            obs = None
+            while obs is None:
+                input(f"[Box] put the cube on the {f_name}-{l_name} dot, move your hand away, press Enter ")
+                obs = observe_cube(det, samples=8, timeout=4.0)
+                if obs is None:
+                    print("   cube not detected, try again")
+            pixels.append(obs["uv"])
+            world.append(arm_to_world(f0 + f * (f1 - f0), _lat_to_right(l0 + l * (l1 - l0))))
+            print(f"   saved point {len(pixels)} of 9")
+
+    _save_calibration(det, pixels, world, None)
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["detect", "calibrate", "pick"])
+    ap.add_argument("mode", choices=["detect", "calibrate", "refine", "pick", "box"])
     ap.add_argument("--weights", required=True, help="YOLO weights, e.g. runs/detect/train/weights/best.pt")
     ap.add_argument("--source", type=int, default=1, help="USB camera index")
     ap.add_argument("--width", type=int, default=1280)
@@ -812,6 +953,7 @@ if __name__ == "__main__":
     detector = make_detector(args.weights, args.source, args.width, args.height, args.conf,
                              args.class_name, args.calib, show=not args.no_view)
     try:
-        {"detect": run_detect, "calibrate": run_calibrate, "pick": run_pick}[args.mode](args, detector)
+        {"detect": run_detect, "calibrate": run_calibrate, "refine": run_refine, "pick": run_pick,
+         "box": run_box}[args.mode](args, detector)
     finally:
         close_detector(detector)

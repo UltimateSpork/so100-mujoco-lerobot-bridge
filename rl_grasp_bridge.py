@@ -217,6 +217,7 @@ def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
     roll_offset = 0.0
     step_dt = ge.SUBSTEPS * model.opt.timestep
     sampled_ctrls = []
+    ik_data = mujoco.MjData(model)
     lifted = False
 
     for step_idx in range(max_steps):
@@ -244,7 +245,8 @@ def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
             roll_id = arm["act_ids"][4]
             roll = float(np.clip(ctrl[roll_id] + action[3] * ge.ROLL_STEP, arm["q_lo"][4], arm["q_hi"][4]))
             ctrl[roll_id] = roll
-            ctrl[arm["act_ids"][:4]] = _ik_cartesian_step(model, scratch, arm, tip_target, roll, jacp, jacr)
+            ik_data.ctrl[:] = scratch.ctrl
+            ctrl[arm["act_ids"][:4]] = _ik_cartesian_step(model, ik_data, arm, tip_target, roll, jacp, jacr)
             ctrl[arm["grip_act"]] += action[4] * jaw_delta
         else:
             ctrl[act_idx] += action * joint_delta
@@ -288,8 +290,13 @@ def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
     lift_tip = np.array([cur_tip[0], cur_tip[1], grasp_z + pa.GRASP_LIFT_DZ])
     drop_hover_tip = np.array([target_xy[0], target_xy[1], grasp_z + pa.GRASP_LIFT_DZ + pa.GRASP_CLEAR_DZ])
 
-    q_lift, err_lift = pa.solve_ik(model, scratch, arm, lift_tip, prev_q)
-    q_drop, err_drop = pa.solve_ik(model, scratch, arm, drop_hover_tip, q_lift)
+    old_pitch = pa.GRIPPER_PITCH_DEG
+    pa.GRIPPER_PITCH_DEG = ge.GRASP_PITCH_DEG
+    try:
+        q_lift, err_lift = pa.solve_ik(model, scratch, arm, lift_tip, prev_q)
+        q_drop, err_drop = pa.solve_ik(model, scratch, arm, drop_hover_tip, q_lift)
+    finally:
+        pa.GRIPPER_PITCH_DEG = old_pitch
     q_lift[4] = prev_q[4]                   # don't let IK posture drift rotate the wrist while holding
     q_drop[4] = prev_q[4]
     carry_time = max(1.2, float(np.linalg.norm(target_xy - cur_tip[:2])) / 0.08)

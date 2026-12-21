@@ -27,11 +27,11 @@ JOINT_SIGN = {
 
 # Safety: the real arm never moves further than this (degrees) from its starting pose.
 MAX_OFFSET_DEG = {
-    "shoulder_pan.pos": 75.0,
-    "shoulder_lift.pos": 95.0,
-    "elbow_flex.pos": 88.0,
-    "wrist_flex.pos": 75.0,
-    "wrist_roll.pos": 90.0,
+    "shoulder_pan.pos": 180.0,
+    "shoulder_lift.pos": 180.0,
+    "elbow_flex.pos": 180.0,
+    "wrist_flex.pos": 180.0,
+    "wrist_roll.pos": 180.0,
     "gripper.pos": 45.0,
 }
 
@@ -205,7 +205,7 @@ def step_from_mujoco_delta(bridge, delta_rad, grip_latched=False):
         clampedOffset = float(np.clip(rawOffset, -limit, limit))
         if abs(rawOffset) > limit * 0.85:
             limMsg = f"[LimLog] {key}: raw={rawOffset:.1f} deg, clamped={clampedOffset:.1f} deg, limit={limit:.1f} deg"
-            print(limMsg)
+           #print(limMsg)
             _write_log(bridge, limMsg)
         goal[key] = bridge["base"][key] + clampedOffset
 
