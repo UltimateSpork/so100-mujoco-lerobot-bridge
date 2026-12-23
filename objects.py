@@ -56,7 +56,7 @@ def make_object(parts, height, radius, rgba, desc, density=600.0,
 OBJECT_SPECS = {
     "red_block": make_object(
         [part("box", (0.015, 0.015, 0.015), (0, 0, 0.015))],
-        height=0.02, radius=0.020, rgba=(0.85, 0.10, 0.10, 1), density=640,
+        height=0.04, radius=0.040, rgba=(0.85, 0.10, 0.10, 1), density=640,
         desc="a small red cube"),
 
     "blue_ball": make_object(

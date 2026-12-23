@@ -42,7 +42,7 @@ import planner_actuators as pa
 
 SUBSTEPS = 25            # physics steps per env step: 25 * 0.002 s = 20 Hz control
 DELTA_FRAC = 0.02        # joint mode: max target change per step, as a fraction of each actuator's range
-REACH_MIN, REACH_MAX = 0.10, 0.25     # objects spawn this far from the arm's base (m); adjust to your arm
+REACH_MIN, REACH_MAX = 0.20, 0.30     # objects spawn this far from the arm's base (m); adjust to your arm
 REACH_SUCCESS = 0.02     # "reach" counts as done when the fingertip is this close (m)
 LIFT_NEEDED = 0.04       # "grasp" counts as done when the object is this far off the table (m)
 NEAR = 0.05              # object must be this close to the fingertip to count as held (m)

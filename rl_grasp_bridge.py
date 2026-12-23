@@ -218,6 +218,7 @@ def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
     step_dt = ge.SUBSTEPS * model.opt.timestep
     sampled_ctrls = []
     lifted = False
+    ik_data = mujoco.MjData(model)           # IK scratch, separate from the rollout so it can't teleport the arm
 
     for step_idx in range(max_steps):
         obs = build_policy_obs(
@@ -244,7 +245,8 @@ def plan_rl_grab(model, data, scratch, amap, skill, positions, start_ctrl,
             roll_id = arm["act_ids"][4]
             roll = float(np.clip(ctrl[roll_id] + action[3] * ge.ROLL_STEP, arm["q_lo"][4], arm["q_hi"][4]))
             ctrl[roll_id] = roll
-            ctrl[arm["act_ids"][:4]] = _ik_cartesian_step(model, scratch, arm, tip_target, roll, jacp, jacr)
+            ik_data.ctrl[:] = scratch.ctrl
+            ctrl[arm["act_ids"][:4]] = _ik_cartesian_step(model, ik_data, arm, tip_target, roll, jacp, jacr)
             ctrl[arm["grip_act"]] += action[4] * jaw_delta
         else:
             ctrl[act_idx] += action * joint_delta

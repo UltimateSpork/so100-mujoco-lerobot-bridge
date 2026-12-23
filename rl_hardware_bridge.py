@@ -7,6 +7,7 @@ Combines:
 """
 import argparse
 import io
+import json
 import os
 import time
 from contextlib import redirect_stdout
@@ -19,6 +20,7 @@ import grasp_env as ge
 import hardware_bridge as hb
 import main as sim_main
 import planner_actuators as pa
+import rl_grasp_bridge as rlgb
 import strategy_env as se
 import strategy_grasp_bridge as sgb
 
@@ -66,6 +68,8 @@ def make_rl_hardware_bridge(
         "step_dt": float(step_dt),
         "grip_latched": False,
         "history": [],
+        "correction": np.zeros((2, 3)),  # camera-measured fix (m) at [grasp height, hover height]
+        "low_learned": False,
     }
 
 
@@ -81,13 +85,90 @@ def stop(rl_hw):
     hb.stop(rl_hw["hw"])
 
 
+MAX_CORRECTION = 0.05      # m per axis
+
+
+def _tip_of(rl_hw, ctrl):
+    """Where the fingertip is meant to be for these joint targets."""
+    scratch, arm = rl_hw["sim"]["scratch"], rl_hw["arm"]
+    scratch.qpos[arm["qpos_adr"]] = ctrl[arm["act_ids"]]
+    mujoco.mj_kinematics(rl_hw["model"], scratch)
+    return pa.fingertip(scratch, arm).copy()
+
+
+def corrected_ctrl(rl_hw, ctrl):
+    """Shift the commanded fingertip by the learned correction. The twin and the policy never see this."""
+    table = rl_hw.get("correction")
+    if table is None or not np.any(table):
+        return ctrl
+    model, arm, scratch = rl_hw["model"], rl_hw["arm"], rl_hw["sim"]["scratch"]
+    ctrl = np.asarray(ctrl, dtype=np.float64)
+    weight = float(np.clip(np.max(np.abs(ctrl[arm["act_ids"]] - arm["home_q"])) - 0.3, 0.0, 1.0))  # 0 when stowed
+    tip = _tip_of(rl_hw, ctrl)
+    # arm errors change with pose, so blend between the fix learned low down and the one learned at hover height
+    blend = float(np.clip((tip[2] - pa.TABLE_TOP_Z - 0.02) / 0.05, 0.0, 1.0))
+    goal = tip + table[0] + blend * (table[1] - table[0])
+    # An arm that sits high must be told to go below the table top; this floor limits what a bad reading can do
+    goal[2] = max(goal[2], min(tip[2], pa.TABLE_TOP_Z - 0.015))
+    jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+    q = []
+    for target in (tip, goal):
+        scratch.ctrl[:] = ctrl
+        q.append(sgb._ik_cartesian_step(model, scratch, arm, target, ctrl[arm["act_ids"][4]], jacp, jacr))
+    out = ctrl.copy()
+    out[arm["act_ids"][:4]] += weight * (q[1] - q[0])
+    return pa.clamp_ctrl(rl_hw["amap"], out)
+
+
+def visual_correct(rl_hw, level, tries=3):
+    """Compare where the camera sees the gripper with where it should be, and remember the difference."""
+    observe = rl_hw.get("observe_tip")
+    if observe is None:
+        return
+    intended = _tip_of(rl_hw, rl_hw["data"].ctrl)
+    slot = 0 if level == "grasp" else 1
+
+    def settle():
+        for _ in range(20):
+            send_sim_ctrl_to_hardware(rl_hw, rl_hw["data"].ctrl)
+            time.sleep(0.05)
+
+    for _ in range(tries):
+        settle()
+        actual = observe()
+        if actual is None:
+            print("[Feedback] gripper marker not visible; keeping the last correction")
+            return
+        off = actual - intended
+        radial = intended[:2] - rl_hw["arm"]["base_xy"]
+        radial = radial / max(float(np.linalg.norm(radial)), 1e-9)
+        reach, side, height = off[:2] @ radial, off[:2] @ np.array([radial[1], -radial[0]]), off[2]
+        print(f"[Feedback] gripper is {abs(reach) * 1000:.0f} mm {'too far' if reach > 0 else 'short'}, "
+              f"{abs(side) * 1000:.0f} mm {'right' if side > 0 else 'left'}, "
+              f"{abs(height) * 1000:.0f} mm {'high' if height > 0 else 'low'}")
+        if np.linalg.norm(off) > 0.08:
+            print("[Feedback] over 8 cm looks like a bad reading; ignored (check the gripper marker)")
+            return
+        if np.linalg.norm(off) < 0.004:
+            break
+        rl_hw["correction"][slot] = np.clip(rl_hw["correction"][slot] - 0.8 * off, -MAX_CORRECTION, MAX_CORRECTION)
+        if level == "grasp":
+            rl_hw["low_learned"] = True
+        elif not rl_hw["low_learned"]:
+            rl_hw["correction"][0] = rl_hw["correction"][1]          # best first guess for lower down
+        if rl_hw.get("correction_file"):
+            with open(rl_hw["correction_file"], "w") as f:
+                json.dump(rl_hw["correction"].tolist(), f)
+    settle()
+
+
 def send_sim_ctrl_to_hardware(rl_hw, ctrl_vec, grip_latched=None):
     """Translate a MuJoCo ctrl vector into safe relative degree commands on the real SO-100."""
     if grip_latched is not None:
         rl_hw["grip_latched"] = bool(grip_latched)
     arm = rl_hw["arm"]
     act_indices = np.append(arm["act_ids"], arm["grip_act"])
-    delta_rad = np.asarray(ctrl_vec, dtype=np.float64)[act_indices] - rl_hw["amap"]["home"][act_indices]
+    delta_rad = np.asarray(corrected_ctrl(rl_hw, ctrl_vec), dtype=np.float64)[act_indices] - rl_hw["amap"]["home"][act_indices]
     hb.step_from_mujoco_delta(rl_hw["hw"], delta_rad, grip_latched=rl_hw["grip_latched"])
 
 
@@ -131,17 +212,24 @@ def _set_twin_to_start_pose(rl_hw, duration=1.0):
 def execute_single_attempt_on_hardware(rl_hw, obj_name, seen_xy, seen_yaw, attempt=0):
     """Run one closed-loop StrategyEnv attempt on the physical SO-100 arm."""
     model, data, amap, arm = rl_hw["model"], rl_hw["data"], rl_hw["amap"], rl_hw["arm"]
-    obs = sgb.build_strategy_obs(
-        arm, obj_name, seen_xy, seen_yaw, attempt=attempt, history=rl_hw["history"]
-    )
-    if rl_hw["policy"] is None:
-        raw_action = np.zeros(4, dtype=np.float32)
+    policy = rl_hw["policy"]
+    # 5 actions = grasp_env residual policy (train_rl.py --residual); 4 actions = strategy policy
+    residual = policy is not None and policy.action_space.shape == (5,)
+    if residual:
+        params = sgb.decode_strategy_action(arm, obj_name, seen_xy, seen_yaw, np.zeros(4))
+        params["rest_shifted"], params["depth"] = pa.object_rest_z(obj_name), ge.SCRIPT_DEPTH
     else:
-        raw_action, _ = rl_hw["policy"].predict(obs, deterministic=True)
+        obs = sgb.build_strategy_obs(
+            arm, obj_name, seen_xy, seen_yaw, attempt=attempt, history=rl_hw["history"]
+        )
+        if rl_hw["policy"] is None:
+            raw_action = np.zeros(4, dtype=np.float32)
+        else:
+            raw_action, _ = rl_hw["policy"].predict(obs, deterministic=True)
 
-    params = sgb.decode_strategy_action(
-        arm, obj_name, seen_xy, seen_yaw, raw_action, action_scale=rl_hw["action_scale"]
-    )
+        params = sgb.decode_strategy_action(
+            arm, obj_name, seen_xy, seen_yaw, raw_action, action_scale=rl_hw["action_scale"]
+        )
     print(
         f"[RL-HW] Attempt {attempt + 1}/{se.MAX_ATTEMPTS} on {obj_name}: "
         f"grasp_xy=({params['grasp_xy'][0]:.3f}, {params['grasp_xy'][1]:.3f}), "
@@ -149,6 +237,12 @@ def execute_single_attempt_on_hardware(rl_hw, obj_name, seen_xy, seen_yaw, attem
     )
 
     _set_twin_to_start_pose(rl_hw, duration=1.0)
+    if residual:                                   # this policy observes the cube, so the twin needs it in place
+        sim_main.place_object(rl_hw["sim"], obj_name, np.asarray(seen_xy, dtype=np.float64), float(seen_yaw))
+        mujoco.mj_forward(model, data)
+        for _ in range(50):
+            mujoco.mj_step(model, data)
+    roll_base, roll_offset = float(data.ctrl[arm["act_ids"][4]]), 0.0
 
     act_idx = np.append(arm["act_ids"], arm["grip_act"])
     lo, hi = amap["lo"][act_idx], amap["hi"][act_idx]
@@ -171,29 +265,51 @@ def execute_single_attempt_on_hardware(rl_hw, obj_name, seen_xy, seen_yaw, attem
         t0 = time.monotonic()
         tip = pa.fingertip(data, arm)
         prev = state["phase"]
-        act = ge.scripted_step(tip, tip_target, grasp_xy, rest_shifted, state)
+        goal_xy = grasp_xy
+        if residual:                               # same order as GraspEnv: observe, then advance the script
+            obs = rlgb.build_policy_obs(model, data, amap, arm, obj_name, tip_target, "cartesian", True, state)
+            correction = np.clip(policy.predict(obs, deterministic=True)[0], -1.0, 1.0)
+            goal_xy = data.body(obj_name).xpos[:2].copy()
+        shift = rl_hw.get("side_shift", 0.0)          # m, >0 moves the gripper toward its fixed finger's side
+        if shift:
+            axis = data.xmat[arm["ee_body"]].reshape(3, 3)[:2, 0]      # jaw +x = toward the fixed finger
+            goal_xy = goal_xy + shift * axis / max(float(np.linalg.norm(axis)), 1e-9)
+        act = ge.scripted_step(tip, tip_target, goal_xy, rest_shifted, state)
+        if residual:
+            act = act + ge.RESIDUAL_SCALE * correction
+            if prev in ("above", "down"):
+                roll_offset += ge.ROLL_SMOOTH * (ge.ROLL_OFFSET_MAX * correction[3] - roll_offset)
+            roll_goal = float(np.clip(roll_base + roll_offset, arm["q_lo"][4], arm["q_hi"][4]))
 
-        if prev == "down" and state["phase"] == "close":
+        if not residual and prev == "down" and state["phase"] == "close":
             stillHigh = float(tip[2]) > targetGraspZ + 0.015
             if stillHigh and descentGraceSteps < maxDescentGrace:
                 state["phase"] = "down"
                 state["t"] = min(state["t"], 45)
                 descentGraceSteps += 1
                 act[4] = 1.0
-                downGoal = np.array([grasp_xy[0], grasp_xy[1], targetGraspZ])
+                downGoal = np.array([goal_xy[0], goal_xy[1], targetGraspZ])
                 act[:3] = np.clip((downGoal - tip_target) / ge.MAX_STEP_XYZ, -1.0, 1.0)
 
         roll_now = float(data.ctrl[arm["act_ids"][4]])
-        if prev == "above" and state["phase"] == "down" and abs(roll_goal - roll_now) > 0.08 and step_idx < 150:
+        if not residual and prev == "above" and state["phase"] == "down" and abs(roll_goal - roll_now) > 0.08 and step_idx < 150:
             state["phase"], state["t"] = "above", 0
         act[3] = np.clip((roll_goal - roll_now) / ge.ROLL_STEP, -1.0, 1.0)
+        act = np.clip(act, -1.0, 1.0)
+
+        if prev == "above" and state["phase"] == "down":
+            visual_correct(rl_hw, "hover")         # fix the aim while still above the cube
+        elif prev == "down" and state["phase"] == "close":
+            visual_correct(rl_hw, "grasp", tries=2)  # fine-tune before the jaw closes
 
         ctrl = data.ctrl.copy()
         tip_target = sgb._clip_tip_target(arm, tip_target + act[:3] * ge.MAX_STEP_XYZ)
         roll_id = arm["act_ids"][4]
         roll = float(np.clip(ctrl[roll_id] + act[3] * ge.ROLL_STEP, arm["q_lo"][4], arm["q_hi"][4]))
         ctrl[roll_id] = roll
-        ctrl[arm["act_ids"][:4]] = sgb._ik_cartesian_step(model, data, arm, tip_target, roll, jacp, jacr)
+        scratch = rl_hw["sim"]["scratch"]          # IK must not overwrite the live twin's joint positions
+        scratch.ctrl[:] = data.ctrl                # ...but must still warm-start from the live targets
+        ctrl[arm["act_ids"][:4]] = sgb._ik_cartesian_step(model, scratch, arm, tip_target, roll, jacp, jacr)
         ctrl[arm["grip_act"]] += act[4] * jaw_delta
 
         data.ctrl[:] = pa.clamp_ctrl(amap, ctrl)

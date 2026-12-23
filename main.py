@@ -25,10 +25,10 @@ SEED = None
 MIN_OBJECTS = 2
 MAX_OBJECTS = 4
 RANDOM_YAW = True
-BRIDGE_DRY_RUN = False
+BRIDGE_DRY_RUN = True
 PREEMPTIVE_CHECK = os.environ.get("PREEMPTIVE_CHECK", "1") != "0"
 USE_RL_GRAB = os.environ.get("USE_RL_GRAB", "0") == "1"
-RL_GRAB_MODEL = os.environ.get("RL_GRAB_MODEL", "sac_strategy_v3")
+RL_GRAB_MODEL = os.environ.get("RL_GRAB_MODEL", "best_grasp_policy")
 RL_GRAB_ACTION_MODE = os.environ.get("RL_GRAB_ACTION_MODE", "cartesian")
 RL_GRAB_RESIDUAL = os.environ.get("RL_GRAB_RESIDUAL", "1") != "0"
 RL_STRATEGY_SCALE = float(os.environ.get("RL_STRATEGY_SCALE", "0.4"))
@@ -443,7 +443,13 @@ def start_next_skill(sim):
             return
         sim["skills"].pop(0)
         positions = vis.believed_positions(sim)
-        if USE_RL_GRAB and skill["skill"] == "grab":
+        policy = sgb.load_strategy_policy(RL_GRAB_MODEL) if USE_RL_GRAB and skill["skill"] == "grab" else None
+        if policy is not None and policy.action_space.shape == (5,):      # residual grasp policy
+            plan, messages = rlgb.plan_rl_grab(
+                sim["model"], sim["data"], sim["scratch"], sim["amap"], skill, positions,
+                sim["data"].ctrl.copy(), model_path=RL_GRAB_MODEL,
+                action_mode=RL_GRAB_ACTION_MODE, residual=RL_GRAB_RESIDUAL, max_steps=250)
+        elif USE_RL_GRAB and skill["skill"] == "grab":
             obj_name = skill["object"]
             hist = sim["strategy_history"].get(obj_name, [])
             attempt = int(skill.get("attempt", len(hist)))
