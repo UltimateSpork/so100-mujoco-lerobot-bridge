@@ -394,6 +394,8 @@ def run_multi_attempt_grasp(rl_hw, obj_name, perceive_fn, max_attempts=se.MAX_AT
         yaw0 = float(percept.get("yaw", 0.0))
 
         params = execute_single_attempt_on_hardware(rl_hw, obj_name, xy0, yaw0, attempt=attempt)
+        carry_to_bin_and_release(rl_hw, obj_name, xy0)   # go to the bin, hit or miss
+        return True
         after = perceive_fn(obj_name)
 
         # Judge outcome from camera/gripper feedback

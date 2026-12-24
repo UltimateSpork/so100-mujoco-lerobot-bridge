@@ -32,7 +32,7 @@ parser.add_argument('--resolution', default='1280x720', help='Camera capture res
 parser.add_argument('--record', action='store_true', help='Save the annotated feed to demo1.avi')
 parser.add_argument('--class-name', default=None, help='YOLO class of the red block (default: any class)')
 parser.add_argument('--make-sheet', action='store_true', help='Write aruco_mat.pdf and exit')
-parser.add_argument('--mat-fwd', type=float, default=0.14, help='Mat centre, metres forward of the base pan axis')
+parser.add_argument('--mat-fwd', type=float, default=0.12, help='Mat centre, metres forward of the base pan axis')
 parser.add_argument('--mat-right', type=float, default=0.18, help='Mat centre, metres right of it (negative = left)')
 parser.add_argument('--hfov', type=float, default=60.0, help="Camera's horizontal field of view in degrees")
 parser.add_argument('--camera', default='camera.yml', help='Lens calibration file (used if it exists)')
